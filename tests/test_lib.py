@@ -298,13 +298,18 @@ def test_resolve_env_threads_supports_python_312_without_process_cpu_count(monke
 
 
 def test_two_multiseed_groups_sharing_output_dir_keep_distinct_manifests(tmp_path: Path) -> None:
+    @dataclass
+    class SeededConfig:
+        seed: int = 0
+
     with ExitStack() as resources:
-        first_group = create_run_loggers(resources, ExampleConfig(), (0, 1), run_name="ppo", output_dir=tmp_path)
-        second_group = create_run_loggers(resources, ExampleConfig(), (2, 3), run_name="td3", output_dir=tmp_path)
+        first_group = create_run_loggers(resources, SeededConfig(), (0, 1), run_name="ppo", output_dir=tmp_path)
+        second_group = create_run_loggers(resources, SeededConfig(), (2, 3), run_name="td3", output_dir=tmp_path)
     first_dir = first_group[0].directory.parent
     second_dir = second_group[0].directory.parent
     assert first_dir != second_dir
     assert first_dir.parent == tmp_path and second_dir.parent == tmp_path
+    assert tomllib.loads((first_group[1].directory / "config.toml").read_text()) == {"seed": 1}
     assert json.loads((first_dir / "exp_seeds.json").read_text()) == {
         "schema": 1, "seeds": [{"seed": 0, "dir": "s0"}, {"seed": 1, "dir": "s1"}]
     }
@@ -336,6 +341,7 @@ def test_evaluation_caps_episodes_when_training_disables_time_limit(monkeypatch:
         num_threads=1,
         asynchronous=False,
     ) as default_eval:
+        assert default_eval.horizon == 200
         assert default_eval.backend.max_episode_steps == 200
 
     with AsyncEvaluator(
@@ -351,6 +357,7 @@ def test_evaluation_caps_episodes_when_training_disables_time_limit(monkeypatch:
         num_threads=1,
         asynchronous=False,
     ) as bounded_eval:
+        assert bounded_eval.horizon == 6
         assert bounded_eval.backend.max_episode_steps == 6
         bounded_eval.validate(10, zero_policy)
         step, results = bounded_eval.collect(wait=True)

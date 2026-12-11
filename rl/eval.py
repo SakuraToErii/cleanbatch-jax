@@ -26,6 +26,16 @@ class EvaluationResult:
     returns: tuple[float, ...]
 
 
+def resolve_eval_horizon(backend: VectorEnvBackend, max_episode_steps: int | None = None) -> int:
+    if max_episode_steps is not None:
+        if max_episode_steps < 1:
+            raise ValueError("Evaluation max_episode_steps must be positive")
+        return max_episode_steps
+    if backend.max_episode_steps is not None and backend.max_episode_steps > 0:
+        return backend.max_episode_steps
+    return DEFAULT_EVAL_MAX_STEPS
+
+
 def evaluate_batch(
     backend: VectorEnvBackend,
     policy_fn: EvaluationPolicy,
@@ -41,14 +51,7 @@ def evaluate_batch(
     lanes_per_seed = backend.num_envs // num_seeds
     if lanes_per_seed < 1:
         raise ValueError("Evaluation requires at least one lane per seed")
-    if max_episode_steps is not None and max_episode_steps < 1:
-        raise ValueError("Evaluation max_episode_steps must be positive")
-    if max_episode_steps is not None:
-        horizon = max_episode_steps
-    elif backend.max_episode_steps is not None and backend.max_episode_steps > 0:
-        horizon = backend.max_episode_steps
-    else:
-        horizon = DEFAULT_EVAL_MAX_STEPS
+    horizon = resolve_eval_horizon(backend, max_episode_steps)
     reset_seeds = np.random.SeedSequence(seed).generate_state(episodes).tolist()
     returns = np.empty((num_seeds, episodes), dtype=np.float64)
     observations = np.zeros((backend.num_envs, backend.obs_dim), dtype=np.float32)
@@ -106,20 +109,19 @@ class AsyncEvaluator:
             raise ValueError("Evaluation requires positive seed/episode counts and nonnegative reset seeds")
         if eval_max_episode_steps is not None and eval_max_episode_steps < 1:
             raise ValueError("Evaluation max_episode_steps must be positive")
-        if eval_max_episode_steps is not None:
-            eval_horizon: int | None = eval_max_episode_steps
-        elif max_episode_steps is not None and max_episode_steps > 0:
-            eval_horizon = max_episode_steps
-        else:
-            eval_horizon = None
+        env_horizon = (
+            eval_max_episode_steps
+            if eval_max_episode_steps is not None
+            else (max_episode_steps if max_episode_steps and max_episode_steps > 0 else None)
+        )
         self.backend = make_vector_env(
             env_id,
             backend=backend,
             num_envs=num_seeds * max(eval_episodes, test_episodes),
-            max_episode_steps=eval_horizon,
+            max_episode_steps=env_horizon,
             num_threads=1 if asynchronous else num_threads,
         )
-        self.eval_max_episode_steps = eval_max_episode_steps
+        self.horizon = resolve_eval_horizon(self.backend, eval_max_episode_steps)
         self.num_seeds = num_seeds
         self.eval_seed = eval_seed
         self.eval_episodes = eval_episodes
@@ -136,31 +138,24 @@ class AsyncEvaluator:
     ) -> None:
         self.close()
 
+    def _run_batch(self, policy_fn: EvaluationPolicy, *, seed: int, episodes: int) -> list[EvaluationResult]:
+        return evaluate_batch(
+            self.backend,
+            policy_fn,
+            num_seeds=self.num_seeds,
+            seed=seed,
+            episodes=episodes,
+            max_episode_steps=self.horizon,
+        )
+
     def validate(self, step: int, policy_fn: EvaluationPolicy) -> None:
         if self.pending is not None:
             raise RuntimeError("Collect the previous validation before scheduling another")
         if self.executor is None:
             future: Future[list[EvaluationResult]] = Future()
-            future.set_result(
-                evaluate_batch(
-                    self.backend,
-                    policy_fn,
-                    num_seeds=self.num_seeds,
-                    seed=self.eval_seed,
-                    episodes=self.eval_episodes,
-                    max_episode_steps=self.eval_max_episode_steps,
-                )
-            )
+            future.set_result(self._run_batch(policy_fn, seed=self.eval_seed, episodes=self.eval_episodes))
         else:
-            future = self.executor.submit(
-                evaluate_batch,
-                self.backend,
-                policy_fn,
-                num_seeds=self.num_seeds,
-                seed=self.eval_seed,
-                episodes=self.eval_episodes,
-                max_episode_steps=self.eval_max_episode_steps,
-            )
+            future = self.executor.submit(self._run_batch, policy_fn, seed=self.eval_seed, episodes=self.eval_episodes)
         self.pending = step, future
 
     def collect(self, *, wait: bool = False) -> tuple[int, list[EvaluationResult]] | None:
@@ -177,22 +172,8 @@ class AsyncEvaluator:
     ) -> tuple[list[EvaluationResult], list[EvaluationResult]]:
         if self.pending is not None:
             raise RuntimeError("Collect the final validation before testing")
-        final = evaluate_batch(
-            self.backend,
-            policy_fn,
-            num_seeds=self.num_seeds,
-            seed=self.test_seed,
-            episodes=self.test_episodes,
-            max_episode_steps=self.eval_max_episode_steps,
-        )
-        best = final if best_policy is None else evaluate_batch(
-            self.backend,
-            best_policy,
-            num_seeds=self.num_seeds,
-            seed=self.test_seed,
-            episodes=self.test_episodes,
-            max_episode_steps=self.eval_max_episode_steps,
-        )
+        final = self._run_batch(policy_fn, seed=self.test_seed, episodes=self.test_episodes)
+        best = final if best_policy is None else self._run_batch(best_policy, seed=self.test_seed, episodes=self.test_episodes)
         return final, best
 
     def close(self) -> None:

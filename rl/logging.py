@@ -6,7 +6,7 @@ import re
 import time
 from collections.abc import Sequence
 from contextlib import ExitStack
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from types import TracebackType
@@ -136,12 +136,6 @@ class RunLogger:
         self.events.close()
 
 
-def _with_seed[Config](config: Config, seed: int) -> Config:
-    if any(field.name == "seed" and field.init for field in fields(config)):
-        return replace(config, seed=seed)
-    return config
-
-
 def create_run_loggers[Config](
     resources: ExitStack,
     config: Config,
@@ -155,7 +149,7 @@ def create_run_loggers[Config](
         seed = seeds[0]
         return [
             resources.enter_context(
-                RunLogger(_with_seed(config, seed), seed=seed, run_name=run_name, output_dir=output_dir)
+                RunLogger(replace(config, seed=seed), seed=seed, run_name=run_name, output_dir=output_dir)
             )
         ]
     output_root = Path(output_dir)
@@ -165,7 +159,7 @@ def create_run_loggers[Config](
     loggers = [
         resources.enter_context(
             RunLogger(
-                _with_seed(config, seed),
+                replace(config, seed=seed),
                 seed=seed,
                 run_name=run_name,
                 directory=group_directory / f"s{seed}",
