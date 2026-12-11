@@ -1,0 +1,21 @@
+[project]
+name = "cleanbatch-jax"
+template = "uv"
+
+[run]
+# Switch to algos/td3.py and configs/td3.toml for TD3. Add a placeholder
+# such as --learning-rate {lr} to use exp submit --grid lr=3e-4,1e-3.
+train = "uv run python algos/ppo.py --config configs/ppo.toml --seed {seed}"
+outputs = "runs"
+progress = { arg = "--total-timesteps", metric = "eval/return_mean" }
+
+[resources]
+cpu = 4
+memory = "8Gi"
+gpu = "slice"
+
+[snapshot]
+exclude = ["vendor/mjbatch/build", ".pytest_cache", "runs"]
+
+[report]
+tags = ["eval/return_mean", "train/episodic_return", "perf/steps_per_second"]

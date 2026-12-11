@@ -1,0 +1,4 @@
+env_id = "HalfCheetah-v4"
+num_envs = 1
+utd = 1.0
+total_timesteps = 1_000_000

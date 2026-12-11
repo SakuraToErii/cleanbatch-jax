@@ -2,9 +2,12 @@ version = 1
 revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
-    "python_full_version >= '3.14'",
-    "python_full_version == '3.13.*'",
-    "python_full_version < '3.13'",
+    "python_full_version >= '3.14' and platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "(python_full_version >= '3.14' and platform_machine != 'x86_64') or (python_full_version >= '3.14' and sys_platform != 'linux')",
+    "python_full_version == '3.13.*' and platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "(python_full_version == '3.13.*' and platform_machine != 'x86_64') or (python_full_version == '3.13.*' and sys_platform != 'linux')",
+    "python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "(python_full_version < '3.13' and platform_machine != 'x86_64') or (python_full_version < '3.13' and sys_platform != 'linux')",
 ]
 
 [[package]]
@@ -14,6 +17,43 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/1f/1d/58e2b5a6e4d703ccb2a029943d665974cb3d5a4fb2b3e3675dd03a9df10e/absl_py-2.5.1.tar.gz", hash = "sha256:286e71c82c1a38e75bbcf185f9b37d0305ad7786535107cb49bf4df9ff2e1f95", size = 118387, upload-time = "2026-10-09T08:38:58.037Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b3/7d/01e62f59e4166af1be6238d9f2b7f3453630c51b8044b412d05b5606532a/absl_py-2.5.1-py3-none-any.whl", hash = "sha256:721200f2f0e9960f2ca9dc3a2a706b201f5f75d812c158f059cbbe29eeafbdb8", size = 137673, upload-time = "2026-10-09T08:38:56.629Z" },
+]
+
+[[package]]
+name = "cleanbatch-jax"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "gymnasium", extra = ["mujoco"] },
+    { name = "jax" },
+    { name = "jax", extra = ["cuda13"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "mjbatch" },
+    { name = "mujoco" },
+    { name = "numpy" },
+    { name = "tensorboard" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "pytest-xdist" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "gymnasium", extras = ["mujoco"], specifier = ">=1.4.0" },
+    { name = "jax", specifier = "==0.12.1" },
+    { name = "jax", extras = ["cuda13"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", specifier = "==0.12.1" },
+    { name = "mjbatch", directory = "vendor/mjbatch" },
+    { name = "mujoco", specifier = "==4.1.0" },
+    { name = "numpy", specifier = ">=2.5" },
+    { name = "tensorboard", specifier = ">=2.20" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=9.2.0" },
+    { name = "pytest-xdist", specifier = ">=3.9.0" },
 ]
 
 [[package]]
@@ -407,8 +447,6 @@ dev = [
 examples = [
     { name = "mediapy" },
     { name = "mujoco-menagerie", marker = "python_full_version >= '3.10.12'", specifier = ">=2026.9.0" },
-    { name = "torch", marker = "sys_platform != 'linux'", specifier = "==2.9.0" },
-    { name = "torch", marker = "sys_platform == 'linux'", specifier = "==2.9.0", index = "https://download.pytorch.org/whl/cu128" },
 ]
 
 [[package]]
@@ -1012,48 +1050,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/70/b3/c19426f783614d625699a4b247faf628ea9ab1db228674491767b417f9e1/setuptools-84.2.1.tar.gz", hash = "sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc", size = 1230289, upload-time = "2026-10-20T19:01:37.742Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl", hash = "sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2", size = 876263, upload-time = "2026-10-20T19:01:35.678Z" },
-]
-
-[[package]]
-name = "td3-jax"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "gymnasium", extra = ["mujoco"] },
-    { name = "jax" },
-    { name = "mjbatch" },
-    { name = "mujoco" },
-    { name = "numpy" },
-    { name = "tensorboard" },
-]
-
-[package.optional-dependencies]
-jax-cuda = [
-    { name = "jax", extra = ["cuda13"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "pytest-xdist" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "gymnasium", extras = ["mujoco"], specifier = ">=1.4.0" },
-    { name = "jax", specifier = "==0.12.1" },
-    { name = "jax", extras = ["cuda13"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'jax-cuda'", specifier = "==0.12.1" },
-    { name = "mjbatch", directory = "vendor/mjbatch" },
-    { name = "mujoco", specifier = "==4.1.0" },
-    { name = "numpy", specifier = ">=2.5" },
-    { name = "tensorboard", specifier = ">=2.20" },
-]
-provides-extras = ["jax-cuda"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=9.2.0" },
-    { name = "pytest-xdist", specifier = ">=3.9.0" },
 ]
 
 [[package]]
