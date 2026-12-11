@@ -1,6 +1,7 @@
 """Subset reset and step adapters for CleanBatch and Gymnasium."""
 
 import os
+import warnings
 from collections.abc import Sequence
 from typing import NamedTuple, Protocol
 
@@ -88,8 +89,10 @@ class GymnasiumBackend:
         # num_threads is a backend factory argument; Gymnasium lanes run serially.
         time_limit = -1 if max_episode_steps == 0 else max_episode_steps
         try:
-            for _ in range(num_envs):
-                self.environments.append(gym.make(env_id, max_episode_steps=time_limit))
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=".*is out of date.*")
+                for _ in range(num_envs):
+                    self.environments.append(gym.make(env_id, max_episode_steps=time_limit))
             first_environment = self.environments[0]
             action_space = first_environment.action_space
             if not isinstance(action_space, Box) or not np.issubdtype(action_space.dtype, np.floating):

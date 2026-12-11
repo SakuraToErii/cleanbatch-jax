@@ -62,7 +62,8 @@ def test_config_inheritance_cli_and_round_trip(tmp_path: Path, capsys: pytest.Ca
 
     with pytest.raises(ConfigError, match="did you mean 'total_steps'"):
         load_config(ExampleConfig, overrides={"total_step": 2})
-    for overrides in ({"mode": "turbo"}, {"total_steps": True}, {"normalize": "maybe"}, {"reward_scale": "inf"}):
+    assert load_config(ExampleConfig, overrides={"total_steps": "1e6"}).total_steps == 1_000_000
+    for overrides in ({"mode": "turbo"}, {"total_steps": True}, {"total_steps": "1.5"}, {"normalize": "maybe"}, {"reward_scale": "inf"}):
         with pytest.raises(ConfigError):
             load_config(ExampleConfig, overrides=overrides)
     first_base.write_text('base = "derived.toml"\n')

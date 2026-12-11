@@ -92,8 +92,17 @@ def coerce_config_value(field_name: str, value: object, annotation: type[ConfigV
     elif annotation is int:
         if type(value) is int:
             return value
-        if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value):
-            return int(value)
+        if isinstance(value, str):
+            text = value.replace("_", "")
+            if re.fullmatch(r"[+-]?[0-9]+", text):
+                return int(text)
+            try:
+                converted = float(text)
+            except (OverflowError, ValueError):
+                pass
+            else:
+                if math.isfinite(converted) and converted.is_integer():
+                    return int(converted)
     elif annotation is float:
         if type(value) in (int, float) or isinstance(value, str):
             try:
