@@ -205,7 +205,7 @@ class BatchEnv(VectorEnv):
         rngs: list[np.random.Generator],
     ) -> np.ndarray:
         """Reset selected simulations in one batch call using an independent RNG per simulation."""
-        sim_ids = np.asarray(ids, dtype=np.intp)
+        sim_ids = np.ascontiguousarray(ids, dtype=np.intp)
         if sim_ids.size == 0:
             return np.empty((0, self.task.obs_dim), dtype=self.dtype)
         if sim_ids.size != len(rngs):
@@ -229,7 +229,7 @@ class BatchEnv(VectorEnv):
         actions: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray]]:
         """Step only ``ids`` (sorted unique indices) with ``actions`` without autoreset."""
-        sim_ids = np.asarray(ids, dtype=np.intp)
+        sim_ids = np.ascontiguousarray(ids, dtype=np.intp)
         action_array = np.asarray(actions)
         if action_array.shape != (sim_ids.size, self.nu):
             raise ValueError(
@@ -243,7 +243,7 @@ class BatchEnv(VectorEnv):
                 np.empty((0,), dtype=np.bool_),
                 {},
             )
-        action_array = action_array.astype(self.dtype, copy=False)
+        # Match Gymnasium control costs in the incoming action precision.
         self.task.before_step(self, sim_ids)
         self.ctrl[sim_ids] = action_array
         self._batch.step(sim_ids, nstep=self.frame_skip)

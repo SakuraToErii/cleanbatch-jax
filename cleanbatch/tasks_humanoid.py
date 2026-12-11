@@ -151,7 +151,7 @@ class HumanoidTask(Task):
             self._survival_bonus(healthy, self.terminate_when_unhealthy, self.version)
             * self.healthy_reward
         )
-        ctrl_cost = self.ctrl_cost_weight * np.square(actions).sum(1)
+        ctrl_cost = self.ctrl_cost_weight * np.square(env.ctrl[ids]).sum(1)
         reward = self.forward_reward_weight * x_velocity + bonus - ctrl_cost
         if self.version >= 5:  # v5 pays for the contact forces too
             reward = reward - self.contact_cost(env, ids)
@@ -267,7 +267,7 @@ class HumanoidStandupTask(Task):
         upward = (
             (env.qpos[ids, 2] - 0.0) / env.model.opt.timestep * self.uph_cost_weight
         )
-        quadratic_control = self.ctrl_cost_weight * np.square(actions).sum(1)
+        quadratic_control = self.ctrl_cost_weight * np.square(env.ctrl[ids]).sum(1)
         impact = self.impact_cost_weight * np.square(env.f["cfrc_ext"][ids]).sum((1, 2))
         impact = np.clip(impact, *self.impact_cost_range)
         return upward - quadratic_control - impact + 1.0
