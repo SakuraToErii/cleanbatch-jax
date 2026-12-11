@@ -1,0 +1,35 @@
+[project]
+name = "cleanbatch-jax"
+version = "0.1.0"
+description = "Single-file JAX RL algorithms (TD3, PPO) with thin shared library and mjbatch CPU-parallel MuJoCo"
+requires-python = ">=3.12"
+dependencies = [
+    "jax==0.12.1",
+    "tensorboard>=2.20",
+    "numpy>=2.5",
+    "gymnasium[mujoco]>=1.4.0",
+    "mujoco==4.1.0",
+    "mjbatch>=0.1.4",
+]
+
+[project.optional-dependencies]
+jax-cuda = [
+    "jax[cuda13]==0.12.1 ; platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+mjbatch = { path = "vendor/mjbatch" }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-xdist>=3.9.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-n auto"
