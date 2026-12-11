@@ -96,35 +96,40 @@ class PPOState(NamedTuple):
 
 
 class RolloutBuffer(NamedTuple):
-    observations: np.ndarray | Array
-    actions: np.ndarray | Array
-    log_probs: np.ndarray | Array
-    rewards: np.ndarray | Array
-    terminated: np.ndarray | Array
-    truncated: np.ndarray | Array
-    values: np.ndarray | Array
-    truncation_observations: np.ndarray | Array
+    observations: Array
+    actions: Array
+    log_probs: Array
+    values: Array
 
     @classmethod
     def allocate(
-        cls, seed_count: int, num_steps: int, num_envs: int, obs_dim: int, action_dim: int
+        cls,
+        seed_count: int,
+        num_steps: int,
+        num_envs: int,
+        obs_dim: int,
+        action_dim: int,
+        device: Device,
     ) -> "RolloutBuffer":
         batch_shape = (seed_count, num_steps, num_envs)
         return cls(
-            np.empty((*batch_shape, obs_dim), np.float32),
-            np.empty((*batch_shape, action_dim), np.float32),
-            np.empty(batch_shape, np.float32),
-            np.empty(batch_shape, np.float32),
-            np.empty(batch_shape, np.bool_),
-            np.empty(batch_shape, np.bool_),
-            np.empty(batch_shape, np.float32),
-            np.zeros((*batch_shape, obs_dim), np.float32),
+            jnp.zeros((*batch_shape, obs_dim), jnp.float32, device=device),
+            jnp.zeros((*batch_shape, action_dim), jnp.float32, device=device),
+            jnp.zeros(batch_shape, jnp.float32, device=device),
+            jnp.zeros(batch_shape, jnp.float32, device=device),
         )
 
 
 class UpdateFunction(Protocol):
     def __call__(
-        self, state: PPOState, rollout: RolloutBuffer, last_observations: np.ndarray, learning_rate: np.float32, /
+        self,
+        state: PPOState,
+        rollout: RolloutBuffer,
+        rewards: Array,
+        dones: Array,
+        last_observations: Array,
+        learning_rate: np.float32,
+        /,
     ) -> tuple[PPOState, dict[str, Array]]: ...
 
 
@@ -169,12 +174,11 @@ def environment_actions(actions: Array, bounds: ActionBounds) -> Array:
 
 
 def compute_gae(
-    rollout: RolloutBuffer, last_values: Array, truncation_values: Array, *, gamma: float, gae_lambda: float
+    rewards: Array, values: Array, dones: Array, last_values: Array, *, gamma: float, gae_lambda: float
 ) -> tuple[Array, Array]:
-    next_values = jnp.concatenate((rollout.values[1:], last_values[None, :]), axis=0)
-    bootstrap_values = jnp.where(rollout.truncated, truncation_values, next_values)
-    deltas = rollout.rewards + gamma * jnp.where(rollout.terminated, 0.0, bootstrap_values) - rollout.values
-    continues = ~(rollout.terminated | rollout.truncated)
+    next_values = jnp.concatenate((values[1:], last_values[None, :]), axis=0)
+    deltas = rewards + gamma * jnp.where(dones, 0.0, next_values) - values
+    continues = ~dones
 
     def step(next_advantage: Array, current: tuple[Array, Array]) -> tuple[Array, Array]:
         delta, continuation = current
@@ -182,7 +186,7 @@ def compute_gae(
         return advantage, advantage
 
     _, advantages = lax.scan(step, jnp.zeros_like(last_values), (deltas, continues), reverse=True)
-    return advantages, advantages + rollout.values
+    return advantages, advantages + values
 
 
 def make_update_function(config: Args) -> UpdateFunction:
@@ -190,16 +194,16 @@ def make_update_function(config: Args) -> UpdateFunction:
     minibatch_size = batch_size // config.num_minibatches
 
     def run_update(
-        state: PPOState, rollout: RolloutBuffer, last_observations: Array, learning_rate: Array,
+        state: PPOState,
+        rollout: RolloutBuffer,
+        rewards: Array,
+        dones: Array,
+        last_observations: Array,
+        learning_rate: Array,
     ) -> tuple[PPOState, dict[str, Array]]:
         last_values = critic_value(state.params.critic, last_observations, strict_fp32=config.strict_fp32)
-        truncation_values = lax.cond(
-            jnp.any(rollout.truncated & ~rollout.terminated),
-            lambda: critic_value(state.params.critic, rollout.truncation_observations, strict_fp32=config.strict_fp32),
-            lambda: jnp.zeros_like(rollout.values),
-        )
         advantages, returns = compute_gae(
-            rollout, last_values, truncation_values, gamma=config.gamma, gae_lambda=config.gae_lambda
+            rewards, rollout.values, dones, last_values, gamma=config.gamma, gae_lambda=config.gae_lambda
         )
         observations = rollout.observations.reshape(batch_size, -1)
         actions = rollout.actions.reshape(batch_size, -1)
@@ -287,7 +291,7 @@ def make_update_function(config: Args) -> UpdateFunction:
         )
         return updated, metrics
 
-    return jax.jit(jax.vmap(run_update, in_axes=(0, 0, 0, None), axis_name="seeds"), donate_argnums=(0,))
+    return jax.jit(jax.vmap(run_update, in_axes=(0, 0, 0, 0, 0, None), axis_name="seeds"), donate_argnums=(0,))
 
 
 def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], device: Device) -> None:
@@ -321,24 +325,38 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
         state = init_states(init_keys, update_keys)
         update_ppo = make_update_function(config)
 
-        def sample(
-            params: PPOParameters, observations: Array, action_key: Array
-        ) -> tuple[Array, Array, Array, Array, Array]:
+        def sample_step(
+            params: PPOParameters,
+            buffer: RolloutBuffer,
+            observations: Array,
+            action_key: Array,
+            step_index: Array,
+        ) -> tuple[RolloutBuffer, Array, Array]:
             next_key, sample_key = jax.random.split(action_key)
             mean = actor_mean(params.actor, observations, strict_fp32=config.strict_fp32)
             log_std = params.actor["log_std"]
             raw_actions = mean + jnp.exp(log_std) * jax.random.normal(sample_key, mean.shape, dtype=jnp.float32)
+            log_probs = gaussian_log_prob(mean, log_std, raw_actions)
             values = critic_value(params.critic, observations, strict_fp32=config.strict_fp32)
-            return (
-                environment_actions(raw_actions, bounds), raw_actions, gaussian_log_prob(mean, log_std, raw_actions),
-                values, next_key,
+            updated = RolloutBuffer(
+                lax.dynamic_update_slice_in_dim(buffer.observations, observations[None], step_index, axis=0),
+                lax.dynamic_update_slice_in_dim(buffer.actions, raw_actions[None], step_index, axis=0),
+                lax.dynamic_update_slice_in_dim(buffer.log_probs, log_probs[None], step_index, axis=0),
+                lax.dynamic_update_slice_in_dim(buffer.values, values[None], step_index, axis=0),
             )
+            return updated, environment_actions(raw_actions, bounds), next_key
 
         def evaluate_actor(actor: Weights, statistics: Array, observations: Array) -> Array:
             normalized = preprocess_observations(observations, statistics, obs_clip)
             return environment_actions(actor_mean(actor, normalized, strict_fp32=config.strict_fp32), bounds)
 
-        sample_actions = jax.jit(jax.vmap(sample))
+        sample_and_store = jax.jit(
+            jax.vmap(sample_step, in_axes=(0, 0, 0, 0, None)),
+            donate_argnums=(1,),
+        )
+        bootstrap_values = jax.jit(
+            jax.vmap(lambda critic, observations: critic_value(critic, observations, strict_fp32=config.strict_fp32))
+        )
         evaluate_actions = jax.jit(jax.vmap(evaluate_actor))
 
         def evaluation_policy(actor: Weights, statistics: np.ndarray) -> EvaluationPolicy:
@@ -376,7 +394,13 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
         observations = preprocess_observations(
             initial_observations.astype(np.float32), statistics.swapaxes(0, 1)[:, :, None, :], obs_clip
         )
-        rollout = RolloutBuffer.allocate(seed_count, config.num_steps, config.num_envs, environment.obs_dim, environment.action_dim)
+        device_observations = jax.device_put(observations, device)
+        rollout = RolloutBuffer.allocate(
+            seed_count, config.num_steps, config.num_envs, environment.obs_dim, environment.action_dim, device
+        )
+        rollout_rewards = np.empty((seed_count, config.num_steps, config.num_envs), dtype=np.float32)
+        rollout_dones = np.empty((seed_count, config.num_steps, config.num_envs), dtype=np.bool_)
+        step_indices = tuple(jax.device_put(np.int32(step), device) for step in range(config.num_steps))
         episode_returns = np.zeros((seed_count, config.num_envs), dtype=np.float64)
         episode_lengths = np.zeros_like(episode_returns, dtype=np.int64)
         next_eval_step = config.eval_freq
@@ -386,32 +410,30 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
 
         for rollout_index in range(num_rollouts):
             for rollout_step in range(config.num_steps):
-                bounded, raw, log_probs, values, action_keys = sample_actions(state.params, observations, action_keys)
-                bounded, raw, log_probs, values = jax.device_get((bounded, raw, log_probs, values))
+                rollout, bounded, action_keys = sample_and_store(
+                    state.params, rollout, device_observations, action_keys, step_indices[rollout_step]
+                )
                 host_actions = finite_actions(bounded, "PPO")
-                rollout.observations[:, rollout_step] = observations
-                rollout.actions[:, rollout_step] = raw
-                rollout.log_probs[:, rollout_step] = log_probs
-                rollout.values[:, rollout_step] = values
-                next_obs, rewards, terminated, truncated, _ = environment.step_subset(
+                next_obs, step_rewards, terminated, truncated, _ = environment.step_subset(
                     lane_ids, host_actions.reshape(lane_count, environment.action_dim)
                 )
-                rewards = rewards.reshape(seed_count, config.num_envs)
-                terminated = terminated.reshape(rewards.shape)
-                truncated = truncated.reshape(rewards.shape)
-                dones = terminated | truncated
-                rollout.terminated[:, rollout_step] = terminated
-                rollout.truncated[:, rollout_step] = truncated
-                rollout.rewards[:, rollout_step] = rewards
+                step_rewards = step_rewards.reshape(seed_count, config.num_envs)
+                terminated = terminated.reshape(step_rewards.shape)
+                truncated = truncated.reshape(step_rewards.shape)
+                step_dones = terminated | truncated
+                rollout_dones[:, rollout_step] = step_dones
+                rollout_rewards[:, rollout_step] = step_rewards
                 for seed_index, normalizer in enumerate(norm_rewards):
-                    rollout.rewards[seed_index, rollout_step] = normalizer.normalize(rewards[seed_index], dones[seed_index])
+                    rollout_rewards[seed_index, rollout_step] = normalizer.normalize(
+                        step_rewards[seed_index], step_dones[seed_index]
+                    )
 
-                episode_returns += rewards
+                episode_returns += step_rewards
                 episode_lengths += 1
                 raw_next_observations = next_obs.reshape(observation_shape)
-                observations_after_reset = raw_next_observations.copy()
-                ended = np.flatnonzero(dones)
+                ended = np.flatnonzero(step_dones)
                 if ended.size:
+                    observations_after_reset = raw_next_observations.copy()
                     reset_observations = environment.reset_sims(ended, [reset_generators[lane_id] for lane_id in ended])
                     observations_after_reset.reshape(lane_count, environment.obs_dim)[ended] = reset_observations
                     for position in ended:
@@ -422,25 +444,42 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                         logger.scalar("train/episodic_length", episode_lengths[seed_index, lane_index], step)
                         episode_returns[seed_index, lane_index] = 0
                         episode_lengths[seed_index, lane_index] = 0
+                else:
+                    observations_after_reset = raw_next_observations
 
                 for seed_index, normalizer in enumerate(norm_observations):
                     normalizer.update_batch(raw_next_observations[seed_index])
-                    normalizer.update_batch(observations_after_reset[seed_index, dones[seed_index]])
+                    normalizer.update_batch(observations_after_reset[seed_index, step_dones[seed_index]])
                 statistics = observation_statistics()
                 broadcast_statistics = statistics.swapaxes(0, 1)[:, :, None, :]
                 observations = preprocess_observations(
                     observations_after_reset.astype(np.float32), broadcast_statistics, obs_clip
                 )
-                if np.any(truncated & ~terminated):
-                    rollout.truncation_observations[:, rollout_step] = preprocess_observations(
+                device_observations = jax.device_put(observations, device)
+                timeouts = truncated & ~terminated
+                if timeouts.any():
+                    norm_terminal = preprocess_observations(
                         raw_next_observations.astype(np.float32), broadcast_statistics, obs_clip
                     )
+                    terminal_values = np.asarray(
+                        bootstrap_values(state.params.critic, jax.device_put(norm_terminal, device)),
+                        dtype=np.float32,
+                    )
+                    step_target_rewards = rollout_rewards[:, rollout_step]
+                    step_target_rewards[timeouts] += np.float32(config.gamma) * terminal_values[timeouts]
 
             step = (rollout_index + 1) * rollout_steps
             learning_rate = config.learning_rate
             if config.anneal_lr:
                 learning_rate *= 1.0 - rollout_index / num_rollouts
-            state, metrics = update_ppo(state, rollout, observations, np.float32(learning_rate))
+            state, metrics = update_ppo(
+                state,
+                rollout,
+                jax.device_put(rollout_rewards, device),
+                jax.device_put(rollout_dones, device),
+                device_observations,
+                np.float32(learning_rate),
+            )
             host_metrics = jax.device_get(metrics)
             elapsed = perf_counter() - training_started_at
             for seed_index, logger in enumerate(loggers):
