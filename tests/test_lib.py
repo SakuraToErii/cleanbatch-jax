@@ -1,0 +1,282 @@
+"""Check the shared APIs against environment, file format and numerical contracts."""
+
+import json
+import shlex
+import tomllib
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+from rl import envs
+from rl.checkpoint import load_checkpoint, save_checkpoint
+from rl.config import ConfigError, load_config, load_toml_file, parse_cli, parse_seed_spec, to_toml
+from rl.envs import ActionBounds, GymnasiumBackend, make_vector_env, register_backend
+from rl.eval import EvaluationResult, evaluate_batch
+from rl.jax_utils import PRNG_IMPL, RunningReturnNorm, WelfordNorm
+from rl.logging import EventWriter, RunLogger, write_exp_seeds_manifest
+from rl.replay import init_replay, sample_batch, write_batch
+
+
+@dataclass
+class ExampleConfig:
+    total_steps: int = 4
+    reward_scale: float = 1.0
+    mode: Literal["fast", "reference"] = "reference"
+    normalize: bool = False
+    label: str = "default"
+    horizon: int | None = None
+
+
+def test_config_inheritance_cli_and_round_trip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    first_base = tmp_path / "first.toml"
+    second_base = tmp_path / "second.toml"
+    derived = tmp_path / "derived.toml"
+    overlay = tmp_path / "overlay.toml"
+    first_base.write_text('total_steps = 8\nnormalize = true\nlabel = "base 一"\n')
+    second_base.write_text('total_steps = 12\nmode = "fast"\nhorizon = 7\n')
+    derived.write_text('base = ["first.toml", "second.toml"]\nreward_scale = 0.5\n')
+    overlay.write_text('mode = "reference"\n')
+    config = parse_cli(
+        ExampleConfig,
+        ["--config", str(derived), "--overlay", str(overlay), "--total-steps", "27", "--reward_scale=2e-1",
+         "--horizon", "none"],
+    )
+    assert config == ExampleConfig(27, 0.2, "reference", True, "base 一")
+    encoded = to_toml(config)
+    assert tomllib.loads(encoded) == {
+        "total_steps": 27, "reward_scale": 0.2, "mode": "reference", "normalize": True, "label": "base 一"
+    }
+    overlay.write_text(encoded)
+    assert load_config(ExampleConfig, (overlay,)) == config
+    with pytest.raises(SystemExit) as exit_info:
+        parse_cli(ExampleConfig, ["--config", str(overlay), "--print-config"])
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out == encoded
+
+    with pytest.raises(ConfigError, match="did you mean 'total_steps'"):
+        load_config(ExampleConfig, overrides={"total_step": 2})
+    for overrides in ({"mode": "turbo"}, {"total_steps": True}, {"normalize": "maybe"}, {"reward_scale": "inf"}):
+        with pytest.raises(ConfigError):
+            load_config(ExampleConfig, overrides=overrides)
+    first_base.write_text('base = "derived.toml"\n')
+    with pytest.raises(ConfigError, match="inheritance cycle"):
+        load_toml_file(derived)
+
+
+@pytest.mark.parametrize(("spec", "expected"), [
+    ("7", (7,)), ("0-4", (0, 1, 2, 3, 4)), ("1,3,5-7", (1, 3, 5, 6, 7)), ("2,1-3", (2, 1, 3)),
+])
+def test_parse_seed_spec(spec: str, expected: tuple[int, ...]) -> None:
+    assert parse_seed_spec(spec) == expected
+
+
+@pytest.mark.parametrize("spec", ["", "1,,2", "4-2", "-1", "4294967296"])
+def test_reject_invalid_seed_spec(spec: str) -> None:
+    with pytest.raises(ConfigError):
+        parse_seed_spec(spec)
+
+
+@pytest.mark.parametrize("env_id", ["HalfCheetah-v4", "Hopper-v4", "Humanoid-v4"])
+def test_cleanbatch_matches_gymnasium(env_id: str) -> None:
+    with (
+        closing(make_vector_env(env_id, num_envs=3, num_threads=2, max_episode_steps=7)) as batch,
+        closing(make_vector_env(env_id, num_envs=3, backend="gym", max_episode_steps=7)) as gym,
+    ):
+        ids = np.arange(3, dtype=np.intp)
+        generators = envs.lane_reset_generators(543, len(ids))
+        reset_seeds = [10, 17, 33]
+        np.testing.assert_allclose(
+            batch.reset_sims(ids, generators, seeds=reset_seeds),
+            gym.reset_sims(ids, generators, seeds=reset_seeds), rtol=0, atol=1e-11,
+        )
+        generator = np.random.default_rng(101)
+        for step in range(17):
+            active_ids = ids[::2] if step % 3 == 0 else ids
+            actions = generator.uniform(batch.action_low, batch.action_high, (len(active_ids), batch.action_dim))
+            if step % 2:
+                actions = actions.astype(np.float32)
+            batch_step = batch.step_subset(active_ids, actions)
+            gym_step = gym.step_subset(active_ids, actions)
+            for actual, expected in zip(batch_step[:4], gym_step[:4], strict=True):
+                np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-11)
+            done_ids = active_ids[batch_step[2] | batch_step[3]]
+            if done_ids.size:
+                reset_seeds = generator.integers(1000, size=len(done_ids)).tolist()
+                np.testing.assert_allclose(
+                    batch.reset_sims(done_ids, [generators[index] for index in done_ids], seeds=reset_seeds),
+                    gym.reset_sims(done_ids, [generators[index] for index in done_ids], seeds=reset_seeds),
+                    rtol=0, atol=1e-11,
+                )
+
+
+def test_gym_fallback_custom_backend_and_action_bounds(monkeypatch: pytest.MonkeyPatch, asymmetric_env: str) -> None:
+    with closing(make_vector_env("Pendulum-v1", num_envs=2)) as pendulum:
+        assert isinstance(pendulum, GymnasiumBackend)
+        ids = np.array([1], dtype=np.intp)
+        assert pendulum.reset_sims(ids, envs.lane_reset_generators(0, 1)).shape == (1, 3)
+        assert pendulum.step_subset(ids, np.zeros((1, 1), dtype=np.float32))[0].shape == (1, 3)
+
+    monkeypatch.setattr(envs, "BACKENDS", envs.BACKENDS.copy())
+    register_backend("custom", GymnasiumBackend)
+    device = jax.devices("cpu")[0]
+    with closing(make_vector_env(asymmetric_env, num_envs=2, backend="custom", max_episode_steps=8)) as backend:
+        assert backend.obs_dim == 2
+        assert backend.action_dim == 4
+        assert backend.max_episode_steps == 8
+        bounds = ActionBounds.from_backend(backend, device)
+
+        @jax.jit
+        def transform(unit_actions: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+            actions = bounds.denormalize(unit_actions)
+            return actions, bounds.normalize(actions), bounds.clip(actions + 10.0)
+
+        unit_actions = np.array([[-1, 1, 0.5, -0.5], [0, -1, 1, -1]], dtype=np.float32)
+        actions, recovered, clipped = transform(unit_actions)
+        np.testing.assert_allclose(actions[0], [-1.7, 1.3, 4.475, -2.55], rtol=0, atol=5e-7)
+        np.testing.assert_allclose(recovered, unit_actions, rtol=0, atol=3e-7)
+        np.testing.assert_array_equal(clipped, np.tile(backend.action_high.astype(np.float32), (2, 1)))
+        monkeypatch.setattr(backend, "action_low", np.full((4,), 100_000_000.0))
+        monkeypatch.setattr(backend, "action_high", np.full((4,), 100_000_001.0))
+        with pytest.raises(ValueError, match="resolvable in FP32"):
+            ActionBounds.from_backend(backend, device)
+
+
+def test_evaluation_seed_order_survives_wave_and_lane_compaction(asymmetric_env: str) -> None:
+    def policy(observations: np.ndarray) -> np.ndarray:
+        return np.broadcast_to(np.array([-1, 0.9, 4, 0], dtype=np.float32), (*observations.shape[:-1], 4))
+
+    with (
+        closing(make_vector_env(asymmetric_env, num_envs=2)) as one_lane_per_seed,
+        closing(make_vector_env(asymmetric_env, num_envs=6)) as three_lanes_per_seed,
+    ):
+        serial = evaluate_batch(one_lane_per_seed, policy, num_seeds=2, seed=12, episodes=7)
+        compacted = evaluate_batch(three_lanes_per_seed, policy, num_seeds=2, seed=12, episodes=7)
+    assert compacted == serial
+    assert compacted[0] == compacted[1]
+    assert len(set(compacted[0].returns)) > 1
+
+
+def test_replay_ring_wrap_and_sample() -> None:
+    device = jax.devices("cpu")[0]
+
+    @jax.jit
+    def exercise() -> tuple[jax.Array, ...]:
+        initial = init_replay(5, 1, 1, device)
+        small_batch = jnp.arange(3, dtype=jnp.float32)
+        first = write_batch(
+            initial, small_batch[:, None], (small_batch + 1)[:, None], small_batch + 2,
+            jnp.ones_like(small_batch), (small_batch + 3)[:, None],
+        )
+        samples = sample_batch(first, jax.random.key(1, impl=PRNG_IMPL), 32)
+        large_batch = jnp.arange(3, 11, dtype=jnp.float32)
+        wrapped = write_batch(
+            first, large_batch[:, None], (large_batch + 1)[:, None], large_batch + 2,
+            jnp.zeros_like(large_batch), (large_batch + 3)[:, None],
+        )
+        final = write_batch(
+            wrapped, jnp.array([[11.0]]), jnp.array([[12.0]]), jnp.array([13.0]),
+            jnp.array([1.0]), jnp.array([[14.0]]),
+        )
+        return final.obs, final.actions, final.rewards, final.not_done, final.next_obs, final.pos, final.size, samples.obs
+
+    observations, actions, rewards, not_done, next_observations, position, size, samples = exercise()
+    np.testing.assert_array_equal(observations[:, 0], [10, 11, 7, 8, 9])
+    np.testing.assert_array_equal(actions[:, 0], [11, 12, 8, 9, 10])
+    np.testing.assert_array_equal(rewards, [12, 13, 9, 10, 11])
+    np.testing.assert_array_equal(not_done, [0, 1, 0, 0, 0])
+    np.testing.assert_array_equal(next_observations[:, 0], [13, 14, 10, 11, 12])
+    assert (int(position), int(size)) == (2, 5)
+    assert set(np.asarray(samples).ravel()) == {0, 1, 2}
+
+
+def test_normalization_fp64_merge_and_state_validation() -> None:
+    normalizer = WelfordNorm(1)
+    observations = 1e9 + np.array([[1.0], [2.0], [3.0], [4.0], [5.0]])
+    normalizer.update_batch(observations[:2])
+    normalizer.update_batch(observations[2:])
+    assert normalizer.mean[0] == 1_000_000_003
+    assert normalizer.statistics()[1, 0] == pytest.approx(0.632455532, abs=1e-7)
+    restored = WelfordNorm(1)
+    state = normalizer.state_dict()
+    restored.load_state_dict(state)
+    np.testing.assert_array_equal(restored.statistics(), normalizer.statistics())
+    with pytest.raises(ValueError, match="finite with shape"):
+        restored.load_state_dict(state | {"mean": np.array([np.inf])})
+    with pytest.raises(ValueError, match="finite with shape"):
+        restored.load_state_dict(state | {"mean": np.zeros(2)})
+    np.testing.assert_array_equal(restored.statistics(), normalizer.statistics())
+
+    rewards = RunningReturnNorm(2, gamma=0.5)
+    rewards.normalize(np.array([2.0, 4.0]), np.array([True, False]))
+    rewards.normalize(np.array([1.0, 2.0]), np.array([False, False]))
+    np.testing.assert_array_equal(rewards.returns, [1.0, 4.0])
+
+
+def test_atomic_checkpoint_load_and_failure_paths(tmp_path: Path) -> None:
+    path = tmp_path / "actor.npz"
+    weights = {"weight": np.arange(6, dtype=np.float32).reshape(2, 3)}
+    obs_norm = WelfordNorm(2).state_dict()
+    save_checkpoint(path, {"seed": 3}, weights, obs_norm_state=obs_norm)
+    device = jax.devices("cpu")[0]
+    loaded = load_checkpoint(path, device, expected_actor={"weight": (2, 3)})
+    np.testing.assert_array_equal(loaded.actor["weight"], weights["weight"])
+    np.testing.assert_array_equal(loaded.obs_norm["mean"], obs_norm["mean"])
+    assert loaded.config == {"seed": 3}
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="pickle"):
+        save_checkpoint(path, {"seed": 4}, {"weight": np.asarray(["bad"], dtype=object)})
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+    with pytest.raises(ValueError, match="has shape"):
+        load_checkpoint(path, device, expected_actor={"weight": (3, 2)})
+    with pytest.raises(ValueError, match="keys differ"):
+        load_checkpoint(path, device, expected_actor={"wrong": (2, 3)})
+    path.write_bytes(b"not a checkpoint")
+    with pytest.raises(ValueError, match="Invalid checkpoint"):
+        load_checkpoint(path, device)
+
+
+def test_tensorboard_logger_and_packed_seed_manifest(tmp_path: Path) -> None:
+    standalone = tmp_path / "standalone"
+    with closing(EventWriter(standalone)) as writer:
+        writer.add_scalar("test/scalar", 0.125, 8)
+        writer.add_text("test/text", "hello")
+    events = EventAccumulator(str(standalone)).Reload()
+    assert events.Scalars("test/scalar")[0].value == 0.125
+    assert events.Tensors("test/text")[0].tensor_proto.string_val == [b"hello"]
+
+    actor = {"weight": np.ones((1, 1), dtype=np.float32)}
+    result = EvaluationResult(4.5, 0.5, (4.0, 5.0))
+    with (
+        RunLogger(ExampleConfig(), seed=0, run_name="example", output_dir=tmp_path) as first,
+        RunLogger(ExampleConfig(), seed=4, run_name="example", output_dir=tmp_path) as second,
+    ):
+        first.validation(10, result, actor)
+        first.finish(result, result, actor)
+        write_exp_seeds_manifest(tmp_path, [first, second])
+    assert json.loads((tmp_path / "exp_seeds.json").read_text()) == {
+        "schema": 1, "seeds": [{"seed": 0, "dir": first.directory.name}, {"seed": 4, "dir": second.directory.name}]
+    }
+    assert EventAccumulator(str(first.directory)).Reload().Scalars("eval/return_mean")[0].value == 4.5
+    assert next(first.directory.glob("events.out.tfevents.*")).is_file()
+
+
+def test_exp_config_schema() -> None:
+    root = Path(__file__).resolve().parents[1]
+    cluster = tomllib.loads((root / "exp.toml").read_text())
+    command = shlex.split(cluster["run"]["train"])
+    assert cluster["project"] == {"name": "cleanbatch-jax", "template": "uv"}
+    assert cluster["run"]["outputs"] == "runs"
+    assert cluster["run"]["progress"] == {"arg": "--total-timesteps", "metric": "eval/return_mean"}
+    assert command[-2:] == ["--seed", "{seed}"]
+    assert (root / command[3]).is_file() and (root / command[5]).is_file()
+    assert cluster["resources"] == {"cpu": 4, "memory": "8Gi", "gpu": "slice"}
+    assert set(cluster["report"]["tags"]) == {"eval/return_mean", "train/episodic_return", "perf/steps_per_second"}
+    assert {"vendor/mjbatch/build", ".pytest_cache", "runs"} <= set(cluster["snapshot"]["exclude"])

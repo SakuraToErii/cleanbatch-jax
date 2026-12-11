@@ -1,0 +1,110 @@
+"""PPO regression checks for action sampling, GAE and fused minibatch learning."""
+
+import json
+from contextlib import closing
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+
+import jax
+import numpy as np
+import pytest
+
+from algos import ppo
+from rl.checkpoint import load_checkpoint
+from rl.envs import make_vector_env
+from rl.eval import evaluate_batch
+from rl.jax_utils import split_seed_keys, stack_pytrees
+from tests.conftest import CheckArtifacts
+
+PPO_TAGS = {
+    "eval/return_mean", "eval/return_std", "train/episodic_return", "train/episodic_length",
+    "train/policy_loss", "train/value_loss", "train/entropy", "train/approx_kl", "train/clipfrac",
+    "train/explained_variance", "train/learning_rate", "perf/steps_per_second",
+}
+
+
+@pytest.fixture
+def ppo_config(tmp_path: Path) -> ppo.Args:
+    return ppo.Args(
+        env_id="Pendulum-v1", seed=7, total_timesteps=16, num_envs=2, num_steps=4,
+        num_minibatches=2, update_epochs=2, hidden=8, max_episode_steps=4, eval_freq=8,
+        eval_episodes=2, test_episodes=3, output_dir=str(tmp_path), device="cpu", env_threads=1,
+    )
+
+
+@pytest.mark.parametrize("use_asymmetric_bounds", [False, True])
+def test_ppo_train_and_reload(
+    ppo_config: ppo.Args, asymmetric_env: str, check_artifacts: CheckArtifacts, use_asymmetric_bounds: bool,
+) -> None:
+    config = replace(ppo_config, env_id=asymmetric_env) if use_asymmetric_bounds else ppo_config
+    (directory,) = ppo.train(config)
+    reported_final, reported_best = check_artifacts(directory, steps=[8, 16], tags=PPO_TAGS, seed=config.seed)
+    final_checkpoint = load_checkpoint(directory / "final.npz", jax.devices("cpu")[0])
+    assert final_checkpoint.obs_norm is not None
+    assert float(final_checkpoint.obs_norm["count"]) > config.total_timesteps
+    with closing(make_vector_env(
+        config.env_id, num_envs=config.test_episodes, max_episode_steps=config.max_episode_steps
+    )) as backend:
+        for checkpoint_name, reported in [("final.npz", reported_final), ("best.npz", reported_best)]:
+            loaded = ppo.load_policy(directory / checkpoint_name, device="cpu")
+            (tested,) = evaluate_batch(
+                backend, loaded, num_seeds=1, seed=config.test_seed, episodes=config.test_episodes
+            )
+            np.testing.assert_allclose(tested.returns, reported, atol=1e-5, rtol=0)
+
+
+def test_ppo_vmap_matches_single_seed(ppo_config: ppo.Args, tmp_path: Path) -> None:
+    config = replace(ppo_config, async_eval=False, eval_freq=0)
+    packed = ppo.train(replace(config, seeds="7,9", vmap_seeds=True, output_dir=str(tmp_path / "packed")))
+    serial = ppo.train(replace(config, seeds="7,9", output_dir=str(tmp_path / "serial")))
+    device = jax.devices("cpu")[0]
+    actors = [load_checkpoint(path / "final.npz", device) for path in packed]
+    assert not np.array_equal(actors[0].actor["l1.weight"], actors[1].actor["l1.weight"])
+    for packed_checkpoint, packed_directory, serial_directory in zip(actors, packed, serial, strict=True):
+        serial_checkpoint = load_checkpoint(serial_directory / "final.npz", device)
+        for name in packed_checkpoint.actor:
+            np.testing.assert_allclose(packed_checkpoint.actor[name], serial_checkpoint.actor[name], atol=1e-4, rtol=0)
+        for name in packed_checkpoint.obs_norm:
+            np.testing.assert_allclose(
+                packed_checkpoint.obs_norm[name], serial_checkpoint.obs_norm[name], atol=1e-4, rtol=0
+            )
+        packed_scores = json.loads((packed_directory / "eval.json").read_text())
+        serial_scores = json.loads((serial_directory / "eval.json").read_text())
+        np.testing.assert_allclose(
+            packed_scores["final"]["test"]["returns"], serial_scores["final"]["test"]["returns"], atol=1e-4, rtol=0
+        )
+
+
+def test_gae_bootstraps_truncation_without_crossing_episode_boundaries() -> None:
+    rollout = ppo.RolloutBuffer.allocate(1, 4, 1, 1, 1)
+    rollout.rewards[0, :, 0] = [1, 2, 3, 4]
+    rollout.values[0, :, 0] = [1, 2, 3, 4]
+    rollout.terminated[0, :, 0] = [False, False, True, False]
+    rollout.truncated[0, :, 0] = [False, True, True, False]
+    seed_rollout = jax.tree.map(lambda values: values[0], rollout)
+    compute = jax.jit(partial(ppo.compute_gae, gamma=0.5, gae_lambda=1.0))
+    advantages, returns = compute(
+        seed_rollout, np.array([10.0], dtype=np.float32), np.array([[0], [20], [99], [0]], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(advantages[:, 0], [6, 10, 0, 5])
+    np.testing.assert_array_equal(returns[:, 0], [7, 12, 3, 9])
+
+
+def test_rollout_2048_has_fixed_jit_input_count_and_stops_on_kl() -> None:
+    config = ppo.Args(num_steps=2048, num_envs=1, num_minibatches=32, update_epochs=3, target_kl=0.001, hidden=4)
+    rollout = ppo.RolloutBuffer.allocate(1, config.num_steps, config.num_envs, 3, 1)
+    assert len(jax.tree.leaves(rollout)) == len(jax.tree.leaves(ppo.RolloutBuffer.allocate(1, 4, 1, 3, 1))) == 8
+    for array in rollout:
+        array.fill(0)
+    rollout.rewards[0, :, 0] = np.linspace(-1, 1, config.num_steps, dtype=np.float32)
+    rollout.log_probs.fill(100.0)
+    init_keys, update_keys, _ = stack_pytrees([split_seed_keys(11)])
+    initialize = jax.jit(jax.vmap(partial(ppo.initialize_state, obs_dim=3, action_dim=1, hidden=config.hidden)))
+    update = ppo.make_update_function(config)
+    state, metrics = update(
+        initialize(init_keys, update_keys), rollout, np.zeros((1, 1, 3), dtype=np.float32), np.float32(3e-4)
+    )
+    np.testing.assert_array_equal(state.opt_step, [32])
+    assert float(np.asarray(metrics["approx_kl"])[0]) > config.target_kl
+    assert all(np.isfinite(np.asarray(value)).all() for value in metrics.values())
