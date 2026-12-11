@@ -99,3 +99,83 @@ def test_td3_parallel_fractional_utd_and_asymmetric_actions(
     )) as backend:
         (tested,) = evaluate_batch(backend, policy, num_seeds=1, seed=config.test_seed, episodes=config.test_episodes)
     np.testing.assert_allclose(tested.returns, final_returns, atol=1e-6, rtol=0)
+
+
+def test_td3_warmup_skips_actor_forward(
+    td3_config: td3.Args, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_actor_actions = td3.actor_actions
+    original_validate = td3.AsyncEvaluator.validate
+    in_eval = False
+    rollout_actor_calls = 0
+
+    def tracked_validate(self: td3.AsyncEvaluator, step: int, policy_fn: td3.EvaluationPolicy) -> None:
+        nonlocal in_eval
+        in_eval = True
+        original_validate(self, step, policy_fn)
+
+    def tracked_actor_actions(
+        weights: td3.Weights, observations: jax.Array, bounds: ActionBounds, *, strict_fp32: bool
+    ) -> jax.Array:
+        nonlocal rollout_actor_calls
+        if not in_eval:
+            rollout_actor_calls += 1
+        return original_actor_actions(weights, observations, bounds, strict_fp32=strict_fp32)
+
+    monkeypatch.setattr(td3.AsyncEvaluator, "validate", tracked_validate)
+    monkeypatch.setattr(td3, "actor_actions", tracked_actor_actions)
+
+    config = replace(
+        td3_config, total_timesteps=7, num_envs=3, learning_starts=7, eval_freq=0, async_eval=False
+    )
+    (directory,) = td3.train(config)
+    assert rollout_actor_calls == 0
+    scores = json.loads((directory / "eval.json").read_text())
+    assert np.isfinite(scores["final"]["test"]["returns"]).all()
+
+
+def test_td3_vmap_matches_single_seed_across_explore_paths_without_tail_recompile(
+    td3_config: td3.Args, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_actor_actions = td3.actor_actions
+    original_validate = td3.AsyncEvaluator.validate
+    in_eval = False
+    rollout_actor_obs_sizes: list[int] = []
+
+    def tracked_validate(self: td3.AsyncEvaluator, step: int, policy_fn: td3.EvaluationPolicy) -> None:
+        nonlocal in_eval
+        in_eval = True
+        original_validate(self, step, policy_fn)
+
+    def tracked_actor_actions(
+        weights: td3.Weights, observations: jax.Array, bounds: ActionBounds, *, strict_fp32: bool
+    ) -> jax.Array:
+        if not in_eval:
+            rollout_actor_obs_sizes.append(observations.shape[0])
+        return original_actor_actions(weights, observations, bounds, strict_fp32=strict_fp32)
+
+    monkeypatch.setattr(td3.AsyncEvaluator, "validate", tracked_validate)
+    monkeypatch.setattr(td3, "actor_actions", tracked_actor_actions)
+
+    # num_envs=3, learning_starts=4, total_timesteps=11 hits:
+    # step 3 (pure warmup), step 6 (straddling), step 9 (policy), step 11 (tail policy, active_count=2).
+    config = replace(
+        td3_config, num_envs=3, learning_starts=4, total_timesteps=11, batch_size=4, eval_freq=0, async_eval=False
+    )
+    packed = td3.train(replace(config, seeds="7,9", vmap_seeds=True, output_dir=str(tmp_path / "packed")))
+    assert 2 not in rollout_actor_obs_sizes
+    assert rollout_actor_obs_sizes.count(3) == 2
+
+    monkeypatch.undo()
+    serial = td3.train(replace(config, seeds="7,9", output_dir=str(tmp_path / "serial")))
+    device = jax.devices("cpu")[0]
+    for packed_directory, serial_directory in zip(packed, serial, strict=True):
+        packed_actor = load_checkpoint(packed_directory / "final.npz", device).actor
+        serial_actor = load_checkpoint(serial_directory / "final.npz", device).actor
+        for name in packed_actor:
+            np.testing.assert_allclose(packed_actor[name], serial_actor[name], atol=1e-4, rtol=0)
+        packed_scores = json.loads((packed_directory / "eval.json").read_text())
+        serial_scores = json.loads((serial_directory / "eval.json").read_text())
+        np.testing.assert_allclose(
+            packed_scores["final"]["test"]["returns"], serial_scores["final"]["test"]["returns"], atol=1e-4, rtol=0
+        )

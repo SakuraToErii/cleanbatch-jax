@@ -233,20 +233,36 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
         ))()
         write_replay = jax.jit(jax.vmap(write_batch), donate_argnums=(0,))
         run_updates = make_update_function(config, bounds)
+        action_shape = (config.num_envs, environment.action_dim)
 
-        def explore(
+        def warmup_actions(action_key: Array) -> tuple[Array, Array]:
+            next_key, uniform_key = jax.random.split(action_key)
+            random_actions = bounds.denormalize(
+                jax.random.uniform(uniform_key, action_shape, dtype=jnp.float32, minval=-1.0, maxval=1.0)
+            )
+            return bounds.clip(random_actions), next_key
+
+        def policy_explore(actor: Weights, observations: Array, action_key: Array) -> tuple[Array, Array]:
+            next_key, noise_key = jax.random.split(action_key)
+            planned_actions = actor_actions(actor, observations, bounds, strict_fp32=config.strict_fp32)
+            noise = jax.random.normal(noise_key, action_shape, dtype=jnp.float32)
+            return bounds.clip(planned_actions + config.exp_noise * bounds.half_range * noise), next_key
+
+        def mixed_explore(
             actor: Weights, observations: Array, action_key: Array, training_mask: Array
         ) -> tuple[Array, Array]:
             next_key, noise_key, uniform_key = jax.random.split(action_key, 3)
             planned_actions = actor_actions(actor, observations, bounds, strict_fp32=config.strict_fp32)
-            noise = jax.random.normal(noise_key, planned_actions.shape, dtype=jnp.float32)
+            noise = jax.random.normal(noise_key, action_shape, dtype=jnp.float32)
             policy_actions = planned_actions + config.exp_noise * bounds.half_range * noise
-            warmup_actions = bounds.denormalize(jax.random.uniform(
-                uniform_key, planned_actions.shape, dtype=jnp.float32, minval=-1.0, maxval=1.0
-            ))
-            return bounds.clip(jnp.where(training_mask[:, None], policy_actions, warmup_actions)), next_key
+            random_actions = bounds.denormalize(
+                jax.random.uniform(uniform_key, action_shape, dtype=jnp.float32, minval=-1.0, maxval=1.0)
+            )
+            return bounds.clip(jnp.where(training_mask[:, None], policy_actions, random_actions)), next_key
 
-        explore_batch = jax.jit(jax.vmap(explore, in_axes=(0, 0, 0, None)))
+        sample_warmup = jax.jit(jax.vmap(warmup_actions))
+        explore_policy = jax.jit(jax.vmap(policy_explore))
+        explore_mixed = jax.jit(jax.vmap(mixed_explore, in_axes=(0, 0, 0, None)))
         evaluate_actions = jax.jit(jax.vmap(
             lambda actor, observations: actor_actions(actor, observations, bounds, strict_fp32=config.strict_fp32)
         ))
@@ -267,6 +283,7 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
         reset_generators = [generator for seed in seeds for generator in lane_reset_generators(seed, config.num_envs)]
         observations = environment.reset_sims(lane_ids.ravel(), reset_generators).astype(np.float32)
         observations = observations.reshape(seed_count, config.num_envs, environment.obs_dim)
+        device_observations = jax.device_put(observations, device)
         episode_returns = np.zeros(lane_ids.shape, dtype=np.float64)
         episode_lengths = np.zeros(lane_ids.shape, dtype=np.int64)
         utd = Fraction(str(config.utd))
@@ -281,25 +298,38 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             active_count = min(config.num_envs, config.total_timesteps - previous_step)
             step = previous_step + active_count
             active_ids = lane_ids[:, :active_count].ravel()
-            training_mask = previous_step + np.arange(active_count) >= config.learning_starts
-            observations = observations[:, :active_count]
-            actions, action_keys = explore_batch(state.actor, observations, action_keys, training_mask)
+            if step <= config.learning_starts:
+                actions, action_keys = sample_warmup(action_keys)
+            elif previous_step >= config.learning_starts:
+                actions, action_keys = explore_policy(state.actor, device_observations, action_keys)
+            else:
+                training_mask = previous_step + np.arange(config.num_envs) >= config.learning_starts
+                actions, action_keys = explore_mixed(
+                    state.actor, device_observations, action_keys, jax.device_put(training_mask, device)
+                )
+            if active_count < config.num_envs:
+                actions = actions[:, :active_count]
             host_actions = finite_actions(actions, "TD3")
             next_obs, rewards, terminated, truncated, _ = environment.step_subset(
                 active_ids, host_actions.reshape(-1, environment.action_dim)
             )
             next_observations = next_obs.astype(np.float32).reshape(seed_count, active_count, environment.obs_dim)
+            device_next_obs = jax.device_put(next_observations, device)
+            replay_obs = device_observations if active_count == config.num_envs else device_observations[:, :active_count]
             replay = write_replay(
-                replay, observations, actions, rewards.astype(np.float32).reshape(seed_count, active_count),
-                (~terminated).astype(np.float32).reshape(seed_count, active_count), next_observations,
+                replay,
+                replay_obs,
+                actions,
+                jax.device_put(rewards.astype(np.float32).reshape(seed_count, active_count), device),
+                jax.device_put((~terminated).astype(np.float32).reshape(seed_count, active_count), device),
+                device_next_obs,
             )
-            observations = next_observations.copy()
             episode_returns[:, :active_count] += rewards.reshape(seed_count, active_count)
             episode_lengths[:, :active_count] += 1
             ended = np.flatnonzero(terminated | truncated)
             if ended.size:
                 reset_ids = active_ids[ended]
-                observations.reshape(-1, environment.obs_dim)[ended] = environment.reset_sims(
+                reset_obs = environment.reset_sims(
                     reset_ids, [reset_generators[lane_id] for lane_id in reset_ids]
                 )
                 for position in ended:
@@ -309,6 +339,12 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                     logger.scalar("train/episodic_length", episode_lengths[seed_index, lane_index], previous_step + lane_index + 1)
                     episode_returns[seed_index, lane_index] = 0
                     episode_lengths[seed_index, lane_index] = 0
+                if step < config.total_timesteps:
+                    observations = next_observations.copy()
+                    observations.reshape(-1, environment.obs_dim)[ended] = reset_obs
+                    device_observations = jax.device_put(observations, device)
+            elif active_count == config.num_envs and step < config.total_timesteps:
+                device_observations = device_next_obs
 
             training_transitions = max(0, step - max(previous_step, config.learning_starts))
             num_updates, update_credit = divmod(update_credit + training_transitions * utd.numerator, utd.denominator)
