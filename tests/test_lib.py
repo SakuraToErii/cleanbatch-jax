@@ -1,9 +1,10 @@
 """Check the shared APIs against environment, file format and numerical contracts."""
 
 import json
+import os
 import shlex
 import tomllib
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -14,13 +15,13 @@ import numpy as np
 import pytest
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-from rl import envs
+from rl import envs, eval as eval_module
 from rl.checkpoint import load_checkpoint, save_checkpoint
 from rl.config import ConfigError, load_config, load_toml_file, parse_cli, parse_seed_spec, to_toml
-from rl.envs import ActionBounds, GymnasiumBackend, make_vector_env, register_backend
-from rl.eval import EvaluationResult, evaluate_batch
+from rl.envs import ActionBounds, GymnasiumBackend, make_vector_env, register_backend, resolve_env_threads
+from rl.eval import AsyncEvaluator, EvaluationResult, evaluate_batch
 from rl.jax_utils import PRNG_IMPL, RunningReturnNorm, WelfordNorm
-from rl.logging import EventWriter, RunLogger, write_exp_seeds_manifest
+from rl.logging import EventWriter, RunLogger, create_run_loggers, write_exp_seeds_manifest
 from rl.replay import init_replay, sample_batch, write_batch
 
 
@@ -281,3 +282,76 @@ def test_exp_config_schema() -> None:
     assert cluster["resources"] == {"cpu": 4, "memory": "8Gi", "gpu": "slice"}
     assert set(cluster["report"]["tags"]) == {"eval/return_mean", "train/episodic_return", "perf/steps_per_second"}
     assert {"vendor/mjbatch/build", ".pytest_cache", "runs"} <= set(cluster["snapshot"]["exclude"])
+
+
+def test_resolve_env_threads_supports_python_312_without_process_cpu_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(os, "process_cpu_count", raising=False)
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    if hasattr(os, "sched_getaffinity"):
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3})
+    else:
+        monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    assert resolve_env_threads(0, async_eval=True) == 3
+    assert resolve_env_threads(0, async_eval=False) == 4
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")
+    assert resolve_env_threads(0, async_eval=True) == 1
+
+
+def test_two_multiseed_groups_sharing_output_dir_keep_distinct_manifests(tmp_path: Path) -> None:
+    with ExitStack() as resources:
+        first_group = create_run_loggers(resources, ExampleConfig(), (0, 1), run_name="ppo", output_dir=tmp_path)
+        second_group = create_run_loggers(resources, ExampleConfig(), (2, 3), run_name="td3", output_dir=tmp_path)
+    first_dir = first_group[0].directory.parent
+    second_dir = second_group[0].directory.parent
+    assert first_dir != second_dir
+    assert first_dir.parent == tmp_path and second_dir.parent == tmp_path
+    assert json.loads((first_dir / "exp_seeds.json").read_text()) == {
+        "schema": 1, "seeds": [{"seed": 0, "dir": "s0"}, {"seed": 1, "dir": "s1"}]
+    }
+    assert json.loads((second_dir / "exp_seeds.json").read_text()) == {
+        "schema": 1, "seeds": [{"seed": 2, "dir": "s2"}, {"seed": 3, "dir": "s3"}]
+    }
+
+
+def test_evaluation_caps_episodes_when_training_disables_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    zero_policy = lambda observations: np.zeros((*observations.shape[:-1], 1), dtype=np.float32)
+    with closing(make_vector_env("Pendulum-v1", num_envs=1, max_episode_steps=0)) as unlimited:
+        assert unlimited.max_episode_steps is None
+        with pytest.raises(ValueError, match="must be positive"):
+            evaluate_batch(unlimited, zero_policy, num_seeds=1, seed=0, episodes=1, max_episode_steps=0)
+        explicit = evaluate_batch(unlimited, zero_policy, num_seeds=1, seed=0, episodes=1, max_episode_steps=5)
+        monkeypatch.setattr(eval_module, "DEFAULT_EVAL_MAX_STEPS", 5)
+        fallback = evaluate_batch(unlimited, zero_policy, num_seeds=1, seed=0, episodes=1)
+        assert explicit == fallback
+
+    with AsyncEvaluator(
+        "Pendulum-v1",
+        backend="gym",
+        num_seeds=1,
+        eval_seed=0,
+        eval_episodes=1,
+        test_seed=1,
+        test_episodes=1,
+        max_episode_steps=0,
+        num_threads=1,
+        asynchronous=False,
+    ) as default_eval:
+        assert default_eval.backend.max_episode_steps == 200
+
+    with AsyncEvaluator(
+        "Pendulum-v1",
+        backend="gym",
+        num_seeds=1,
+        eval_seed=0,
+        eval_episodes=1,
+        test_seed=1,
+        test_episodes=1,
+        max_episode_steps=0,
+        eval_max_episode_steps=6,
+        num_threads=1,
+        asynchronous=False,
+    ) as bounded_eval:
+        assert bounded_eval.backend.max_episode_steps == 6
+        bounded_eval.validate(10, zero_policy)
+        step, results = bounded_eval.collect(wait=True)
+        assert step == 10 and np.isfinite(results[0].mean)

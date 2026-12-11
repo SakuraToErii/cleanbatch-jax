@@ -49,13 +49,15 @@ def test_td3_train_and_reload(
 
 
 def test_td3_vmap_matches_single_seed(td3_config: td3.Args, tmp_path: Path) -> None:
-    config = replace(td3_config, async_eval=False, eval_freq=0)
-    packed = td3.train(replace(config, seeds="7,9", vmap_seeds=True, output_dir=str(tmp_path / "packed")))
-    serial = td3.train(replace(config, seeds="7,9", output_dir=str(tmp_path / "serial")))
-    manifest = json.loads((tmp_path / "packed" / "exp_seeds.json").read_text())
-    assert manifest == {"schema": 1, "seeds": [
-        {"seed": seed, "dir": directory.name} for seed, directory in zip((7, 9), packed, strict=True)
-    ]}
+    config = replace(td3_config, async_eval=False, eval_freq=0, output_dir=str(tmp_path))
+    packed = td3.train(replace(config, seeds="7,9", vmap_seeds=True))
+    serial = td3.train(replace(config, seeds="7,9"))
+    assert packed[0].parent != serial[0].parent
+    for group in (packed, serial):
+        manifest = json.loads((group[0].parent / "exp_seeds.json").read_text())
+        assert manifest == {"schema": 1, "seeds": [
+            {"seed": seed, "dir": directory.name} for seed, directory in zip((7, 9), group, strict=True)
+        ]}
     device = jax.devices("cpu")[0]
     actors = [load_checkpoint(path / "final.npz", device).actor for path in packed]
     assert not np.array_equal(actors[0]["l1.weight"], actors[1]["l1.weight"])

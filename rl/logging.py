@@ -4,7 +4,9 @@ import csv
 import json
 import re
 import time
-from dataclasses import asdict
+from collections.abc import Sequence
+from contextlib import ExitStack
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from types import TracebackType
@@ -58,13 +60,18 @@ class RunLogger:
         seed: int,
         run_name: str,
         output_dir: str | Path = "runs",
+        directory: str | Path | None = None,
     ) -> None:
         self.seed = seed
         self.config: dict[str, ConfigValue] = asdict(config)
-        output_root = Path(output_dir)
-        output_root.mkdir(parents=True, exist_ok=True)
-        sanitized_name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", run_name)[:100]
-        self.directory = Path(mkdtemp(prefix=f"{sanitized_name}__s{seed}__", dir=output_root))
+        if directory is not None:
+            self.directory = Path(directory)
+            self.directory.mkdir(parents=True, exist_ok=True)
+        else:
+            output_root = Path(output_dir)
+            output_root.mkdir(parents=True, exist_ok=True)
+            sanitized_name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", run_name)[:100]
+            self.directory = Path(mkdtemp(prefix=f"{sanitized_name}__s{seed}__", dir=output_root))
         self.best_path = self.directory / "best.npz"
         self.final_path = self.directory / "final.npz"
         self.eval_path = self.directory / "eval.csv"
@@ -129,18 +136,61 @@ class RunLogger:
         self.events.close()
 
 
-def write_exp_seeds_manifest(output_dir: str | Path, loggers: list[RunLogger]) -> None:
+def _with_seed[Config](config: Config, seed: int) -> Config:
+    if any(field.name == "seed" and field.init for field in fields(config)):
+        return replace(config, seed=seed)
+    return config
+
+
+def create_run_loggers[Config](
+    resources: ExitStack,
+    config: Config,
+    seeds: Sequence[int],
+    *,
+    run_name: str,
+    output_dir: str | Path = "runs",
+) -> list[RunLogger]:
+    """Create per-seed loggers; multi-seed groups get a unique directory and manifest."""
+    if len(seeds) == 1:
+        seed = seeds[0]
+        return [
+            resources.enter_context(
+                RunLogger(_with_seed(config, seed), seed=seed, run_name=run_name, output_dir=output_dir)
+            )
+        ]
+    output_root = Path(output_dir)
+    output_root.mkdir(parents=True, exist_ok=True)
+    sanitized_name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", run_name)[:100]
+    group_directory = Path(mkdtemp(prefix=f"{sanitized_name}__", dir=output_root))
+    loggers = [
+        resources.enter_context(
+            RunLogger(
+                _with_seed(config, seed),
+                seed=seed,
+                run_name=run_name,
+                directory=group_directory / f"s{seed}",
+            )
+        )
+        for seed in seeds
+    ]
+    write_exp_seeds_manifest(group_directory, loggers)
+    return loggers
+
+
+def write_exp_seeds_manifest(manifest_dir: str | Path, loggers: list[RunLogger]) -> Path | None:
     if len(loggers) < 2:
-        return
-    output_root = Path(output_dir).resolve()
+        return None
+    manifest_root = Path(manifest_dir).resolve()
     manifest = {
         "schema": 1,
         "seeds": [
-            {"seed": logger.seed, "dir": logger.directory.resolve().relative_to(output_root).as_posix()}
+            {"seed": logger.seed, "dir": logger.directory.resolve().relative_to(manifest_root).as_posix()}
             for logger in loggers
         ],
     }
-    with TemporaryDirectory(dir=output_root) as temporary_directory:
+    manifest_path = manifest_root / "exp_seeds.json"
+    with TemporaryDirectory(dir=manifest_root) as temporary_directory:
         pending_path = Path(temporary_directory) / "exp_seeds.json"
         pending_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        pending_path.replace(output_root / "exp_seeds.json")
+        pending_path.replace(manifest_path)
+    return manifest_path

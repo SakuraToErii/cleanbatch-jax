@@ -235,12 +235,22 @@ def lane_reset_generators(seed: int, num_envs: int) -> list[np.random.Generator]
     return [np.random.default_rng(child) for child in np.random.SeedSequence(seed).spawn(num_envs)]
 
 
+def available_cpu_count() -> int:
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    if process_cpu_count is not None:
+        return process_cpu_count() or 1
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if sched_getaffinity is not None:
+        return len(sched_getaffinity(0)) or 1
+    return os.cpu_count() or 1
+
+
 def resolve_env_threads(num_threads: int, *, async_eval: bool) -> int:
     if num_threads < 0:
         raise ValueError("env_threads must be nonnegative")
     if num_threads:
         return num_threads
-    cpu_count = os.process_cpu_count() or 1
+    cpu_count = available_cpu_count()
     omp_threads = os.environ.get("OMP_NUM_THREADS", "")
     if omp_threads.isdecimal() and int(omp_threads) > 0:
         cpu_count = min(cpu_count, int(omp_threads))

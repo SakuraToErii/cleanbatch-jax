@@ -12,6 +12,9 @@ from rl.envs import VectorEnvBackend, make_vector_env
 from rl.jax_utils import finite_actions
 
 
+DEFAULT_EVAL_MAX_STEPS = 1000
+
+
 class EvaluationPolicy(Protocol):
     def __call__(self, observations: np.ndarray, /) -> np.ndarray | Array: ...
 
@@ -38,7 +41,14 @@ def evaluate_batch(
     lanes_per_seed = backend.num_envs // num_seeds
     if lanes_per_seed < 1:
         raise ValueError("Evaluation requires at least one lane per seed")
-    horizon = backend.max_episode_steps if max_episode_steps is None else max_episode_steps
+    if max_episode_steps is not None and max_episode_steps < 1:
+        raise ValueError("Evaluation max_episode_steps must be positive")
+    if max_episode_steps is not None:
+        horizon = max_episode_steps
+    elif backend.max_episode_steps is not None and backend.max_episode_steps > 0:
+        horizon = backend.max_episode_steps
+    else:
+        horizon = DEFAULT_EVAL_MAX_STEPS
     reset_seeds = np.random.SeedSequence(seed).generate_state(episodes).tolist()
     returns = np.empty((num_seeds, episodes), dtype=np.float64)
     observations = np.zeros((backend.num_envs, backend.obs_dim), dtype=np.float32)
@@ -64,7 +74,7 @@ def evaluate_batch(
             episode_returns[active_ids] += rewards
             observations[active_ids] = next_observations
             episode_steps += 1
-            if horizon and episode_steps >= horizon:
+            if episode_steps >= horizon:
                 break
             active_ids = active_ids[~(terminated | truncated)]
         returns[:, start : start + len(wave_seeds)] = episode_returns[lane_ids[:, : len(wave_seeds)]]
@@ -88,18 +98,28 @@ class AsyncEvaluator:
         test_seed: int,
         test_episodes: int,
         max_episode_steps: int | None,
+        eval_max_episode_steps: int | None = None,
         num_threads: int,
         asynchronous: bool,
     ) -> None:
         if min(num_seeds, eval_episodes, test_episodes) < 1 or min(eval_seed, test_seed) < 0:
             raise ValueError("Evaluation requires positive seed/episode counts and nonnegative reset seeds")
+        if eval_max_episode_steps is not None and eval_max_episode_steps < 1:
+            raise ValueError("Evaluation max_episode_steps must be positive")
+        if eval_max_episode_steps is not None:
+            eval_horizon: int | None = eval_max_episode_steps
+        elif max_episode_steps is not None and max_episode_steps > 0:
+            eval_horizon = max_episode_steps
+        else:
+            eval_horizon = None
         self.backend = make_vector_env(
             env_id,
             backend=backend,
             num_envs=num_seeds * max(eval_episodes, test_episodes),
-            max_episode_steps=max_episode_steps,
+            max_episode_steps=eval_horizon,
             num_threads=1 if asynchronous else num_threads,
         )
+        self.eval_max_episode_steps = eval_max_episode_steps
         self.num_seeds = num_seeds
         self.eval_seed = eval_seed
         self.eval_episodes = eval_episodes
@@ -123,7 +143,12 @@ class AsyncEvaluator:
             future: Future[list[EvaluationResult]] = Future()
             future.set_result(
                 evaluate_batch(
-                    self.backend, policy_fn, num_seeds=self.num_seeds, seed=self.eval_seed, episodes=self.eval_episodes
+                    self.backend,
+                    policy_fn,
+                    num_seeds=self.num_seeds,
+                    seed=self.eval_seed,
+                    episodes=self.eval_episodes,
+                    max_episode_steps=self.eval_max_episode_steps,
                 )
             )
         else:
@@ -134,6 +159,7 @@ class AsyncEvaluator:
                 num_seeds=self.num_seeds,
                 seed=self.eval_seed,
                 episodes=self.eval_episodes,
+                max_episode_steps=self.eval_max_episode_steps,
             )
         self.pending = step, future
 
@@ -152,10 +178,20 @@ class AsyncEvaluator:
         if self.pending is not None:
             raise RuntimeError("Collect the final validation before testing")
         final = evaluate_batch(
-            self.backend, policy_fn, num_seeds=self.num_seeds, seed=self.test_seed, episodes=self.test_episodes
+            self.backend,
+            policy_fn,
+            num_seeds=self.num_seeds,
+            seed=self.test_seed,
+            episodes=self.test_episodes,
+            max_episode_steps=self.eval_max_episode_steps,
         )
         best = final if best_policy is None else evaluate_batch(
-            self.backend, best_policy, num_seeds=self.num_seeds, seed=self.test_seed, episodes=self.test_episodes
+            self.backend,
+            best_policy,
+            num_seeds=self.num_seeds,
+            seed=self.test_seed,
+            episodes=self.test_episodes,
+            max_episode_steps=self.eval_max_episode_steps,
         )
         return final, best
 

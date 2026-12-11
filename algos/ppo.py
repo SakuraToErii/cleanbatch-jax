@@ -2,7 +2,7 @@
 
 import math
 from contextlib import ExitStack, closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from time import perf_counter
@@ -37,7 +37,7 @@ from rl.jax_utils import (
     stack_pytrees,
     unstack_seed,
 )
-from rl.logging import RunLogger, write_exp_seeds_manifest
+from rl.logging import RunLogger, create_run_loggers
 
 
 @dataclass(kw_only=True)
@@ -81,6 +81,7 @@ class Args:
     async_eval: bool = True
     env_threads: int = 0
     max_episode_steps: int | None = None
+    eval_max_episode_steps: int | None = None
 
 
 class PPOParameters(NamedTuple):
@@ -312,7 +313,10 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
         AsyncEvaluator(
             config.env_id, backend=config.backend, num_seeds=seed_count, eval_seed=config.eval_seed,
             eval_episodes=config.eval_episodes, test_seed=config.test_seed, test_episodes=config.test_episodes,
-            max_episode_steps=config.max_episode_steps, num_threads=env_threads, asynchronous=config.async_eval,
+            max_episode_steps=config.max_episode_steps,
+            eval_max_episode_steps=config.eval_max_episode_steps,
+            num_threads=env_threads,
+            asynchronous=config.async_eval,
         ) as evaluator,
     ):
         bounds = ActionBounds.from_backend(environment, device)
@@ -529,19 +533,20 @@ def train(config: Args) -> list[Path]:
         raise ConfigError("Expected gamma and gae_lambda in [0, 1]")
     if min(config.clip_coef, config.ent_coef, config.vf_coef, config.target_kl, config.eval_freq) < 0:
         raise ConfigError("Loss coefficients, target KL and evaluation frequency must be nonnegative")
+    if config.eval_max_episode_steps is not None and config.eval_max_episode_steps < 1:
+        raise ConfigError("eval_max_episode_steps must be positive")
     seeds = parse_seed_spec(config.seeds) if config.seeds else (config.seed,)
     if any(not 0 <= seed < 2**32 for seed in seeds):
         raise ConfigError("Training seeds must be in [0, 2**32)")
     device = resolve_jax_device(config.device, strict_fp32=config.strict_fp32)
     with ExitStack() as resources:
-        loggers = [
-            resources.enter_context(RunLogger(
-                replace(config, seed=seed), seed=seed, run_name=f"{config.env_id}__{config.exp_name}",
-                output_dir=config.output_dir,
-            ))
-            for seed in seeds
-        ]
-        write_exp_seeds_manifest(config.output_dir, loggers)
+        loggers = create_run_loggers(
+            resources,
+            config,
+            seeds,
+            run_name=f"{config.env_id}__{config.exp_name}",
+            output_dir=config.output_dir,
+        )
         if config.vmap_seeds:
             train_group(config, seeds, loggers, device)
         else:
