@@ -13,6 +13,7 @@ import pytest
 
 from algos import ppo
 from rl.checkpoint import load_checkpoint
+from rl.config import ConfigError
 from rl.envs import ActionBounds, lane_reset_generators, make_vector_env
 from rl.eval import evaluate_batch
 from rl.jax_utils import split_seed_keys, stack_pytrees
@@ -32,6 +33,17 @@ def ppo_config(tmp_path: Path) -> ppo.Args:
         num_minibatches=2, update_epochs=2, hidden=8, max_episode_steps=4, eval_freq=8,
         eval_episodes=2, test_episodes=3, output_dir=str(tmp_path), device="cpu", env_threads=1,
     )
+
+
+def test_single_sample_minibatches_require_disabled_advantage_normalization(
+    ppo_config: ppo.Args, check_artifacts: CheckArtifacts
+) -> None:
+    """Normalizing a single advantage silently froze the actor."""
+    config = replace(ppo_config, num_envs=1, num_steps=4, num_minibatches=4)
+    with pytest.raises(ConfigError, match="norm_adv"):
+        ppo.train(config)
+    (directory,) = ppo.train(replace(config, norm_adv=False))
+    check_artifacts(directory, steps=[8, 16], tags=PPO_TAGS, seed=config.seed)
 
 
 @pytest.mark.parametrize("use_asymmetric_bounds", [False, True])

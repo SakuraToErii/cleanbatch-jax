@@ -11,6 +11,7 @@ import pytest
 
 from algos import td3
 from rl.checkpoint import load_checkpoint
+from rl.config import load_config
 from rl.envs import ActionBounds, make_vector_env
 from rl.eval import evaluate_batch
 from rl.replay import ReplayState
@@ -53,12 +54,18 @@ def test_td3_vmap_matches_single_seed(td3_config: td3.Args, tmp_path: Path) -> N
     packed = td3.train(replace(config, seeds="7,9", vmap_seeds=True))
     serial = td3.train(replace(config, seeds="7,9"))
     assert packed[0].parent != serial[0].parent
+    device = jax.devices("cpu")[0]
     for group in (packed, serial):
         manifest = json.loads((group[0].parent / "exp_seeds.json").read_text())
         assert manifest == {"schema": 1, "seeds": [
             {"seed": seed, "dir": directory.name} for seed, directory in zip((7, 9), group, strict=True)
         ]}
-    device = jax.devices("cpu")[0]
+        for seed, directory in zip((7, 9), group, strict=True):
+            saved = load_config(td3.Args, [directory / "config.toml"])
+            assert (saved.seed, saved.seeds) == (seed, "")
+            for filename in ("best.npz", "final.npz"):
+                metadata = load_checkpoint(directory / filename, device).config
+                assert (metadata["seed"], metadata["seeds"]) == (seed, "")
     actors = [load_checkpoint(path / "final.npz", device).actor for path in packed]
     assert not np.array_equal(actors[0]["l1.weight"], actors[1]["l1.weight"])
     for packed_actor, packed_directory, serial_directory in zip(actors, packed, serial, strict=True):
