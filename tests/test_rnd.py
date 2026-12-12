@@ -70,7 +70,11 @@ def test_compact_transitions_and_successful_demonstrations(tmp_path: Path, compa
     np.testing.assert_array_equal(dataset.actions[:, 0], [0, 2, 18, 20, 22])
     np.testing.assert_array_equal(dataset.episode_offsets, [0, 2, 5])
     assert dataset.rewards is None and dataset.terminated is None and dataset.truncated is None
+    np.testing.assert_array_equal(load_expert_transitions(path), [[0, 1], [1, 2], [9, 10], [10, 11], [11, 12]])
+
     demos = tmp_path / "expert.npz"
+    np.savez(demos, observations=states, **markers, success=[0, 1], split="train")
+    np.testing.assert_array_equal(load_expert_transitions(demos), [[9, 10], [10, 11], [11, 12]])
     np.savez(demos, states=states, trajectory_offsets=[0, 3, 5, 7], success=[1, 0, 1], split="train")
     np.testing.assert_array_equal(load_expert_transitions(demos), [[0, 1], [1, 2], [11, 12]])
 
@@ -113,6 +117,12 @@ def test_reject_bad_boundaries_and_held_out_demos(tmp_path: Path) -> None:
         load_expert_transitions(path)
     np.savez(path, states=states, trajectory_offsets=[0, 3, 2, 4])
     with pytest.raises(ValueError, match="Offsets"):
+        load_expert_transitions(path)
+    np.savez(path, observations=states, terminals=[0, 0, 0, 1], valids=[1, 0, 1, 0])
+    with pytest.raises(ValueError, match="valids"):
+        load_expert_transitions(path)
+    np.savez(path, observations=states, terminals=[0, 1, 0, 1], success=[1])
+    with pytest.raises(ValueError, match="success"):
         load_expert_transitions(path)
     np.savez(path, observations=states, next_observations=states + 1, actions=states,
              truncated=[0, 1, 0, 0], episode_offsets=[0, 4])
@@ -159,6 +169,9 @@ def test_frozen_labels_ignore_source_rewards_and_bind_to_order(tmp_path: Path, p
     np.savez(pool, **transitions, rewards=np.arange(5) * 100)
     with pytest.raises(ValueError, match="different dataset"):
         load_dataset(pool, reward_path=output)
+    # The same expert pairs stored as two OGBench episodes must produce identical scores.
+    np.savez(demos, observations=[[0, 0], [1, 1], [1, -1], [2, 0]],
+             actions=np.zeros((4, 1)), terminals=[0, 1, 0, 1])
     relabel(replace(config, chunk_size=5, reward_transform="negative"))
     np.testing.assert_allclose(load_dataset(pool, reward_path=output).rewards, -errors, rtol=1e-5, atol=1e-6)
     np.savez(pool, **{name: values[::-1] for name, values in transitions.items()})

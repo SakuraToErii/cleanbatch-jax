@@ -75,6 +75,21 @@ def reward_vector(values: np.ndarray, count: int) -> NDArray[np.float32]:
     return rewards
 
 
+def ogbench_final_rows(archive: NpzFile, count: int) -> Flags:
+    """Mark final observations in raw and compact OGBench recordings."""
+    if "terminals" not in archive or "terminated" in archive or "truncated" in archive:
+        raise ValueError("OGBench logs require terminals marking final observations")
+    final_rows = flags(archive, "terminals", count)
+    if "valids" in archive:
+        # The compact API also marks the penultimate row as terminal.
+        invalid = ~flags(archive, "valids", count)
+        if np.any(invalid & ~final_rows) or np.any(final_rows[:-1] & ~invalid[:-1] & ~invalid[1:]):
+            raise ValueError("Compact valids and terminals disagree on episode boundaries")
+        final_rows = invalid
+    final_rows[-1] = True
+    return final_rows
+
+
 def load_dataset(path: str | Path, *, reward_path: str | Path | None = None) -> OfflineDataset:
     """Read explicit transitions or OGBench logs with separate recording boundaries."""
     with np.load(path, allow_pickle=False) as archive:
@@ -106,15 +121,7 @@ def load_dataset(path: str | Path, *, reward_path: str | Path | None = None) -> 
             else:
                 boundaries = np.r_[0, np.flatnonzero(ends) + 1]
         else:
-            if "terminals" not in archive or terminated is not None or truncated is not None:
-                raise ValueError("Compact logs require terminals marking final observations")
-            final_rows = flags(archive, "terminals", count)
-            if "valids" in archive:
-                # OGBench's compact API also marks the penultimate row as terminal.
-                invalid = ~flags(archive, "valids", count)
-                if np.any(invalid & ~final_rows) or np.any(final_rows[:-1] & ~invalid[:-1] & ~invalid[1:]):
-                    raise ValueError("Compact valids and terminals disagree on episode boundaries")
-                final_rows = invalid
+            final_rows = ogbench_final_rows(archive, count)
             valid = ~final_rows[:-1]
             if not valid.any():
                 raise ValueError("No within-episode transitions in compact log")
@@ -124,7 +131,6 @@ def load_dataset(path: str | Path, *, reward_path: str | Path | None = None) -> 
             if rewards is not None:
                 rewards = rewards[:-1][valid]
             ends = final_rows[1:][valid]
-            ends[-1] = True
             boundaries = np.r_[0, np.flatnonzero(ends) + 1]
 
     dataset = OfflineDataset(
@@ -144,11 +150,14 @@ def load_dataset(path: str | Path, *, reward_path: str | Path | None = None) -> 
 
 
 def load_expert_transitions(path: str | Path) -> Matrix:
-    """Return [s, s'] pairs from successful training demos or explicit expert pairs."""
+    """Return [s, s'] pairs from OGBench demos, packed trajectories or explicit pairs."""
     with np.load(path, allow_pickle=False) as archive:
         if "split" in archive and archive["split"].item() != "train":
             raise ValueError("Expert demonstrations must come from the training split")
-        if "states" not in archive:
+        if "states" in archive:
+            states = matrix(archive, "states")
+            boundaries = offsets(archive["trajectory_offsets"], len(states))
+        elif "next_observations" in archive:
             current = matrix(archive, "observations")
             following = matrix(archive, "next_observations")
             if current.shape != following.shape:
@@ -160,9 +169,11 @@ def load_expert_transitions(path: str | Path) -> Matrix:
             if not valid.any():
                 raise ValueError("No valid successful expert transitions")
             return np.concatenate((current[valid], following[valid]), axis=1)
+        else:
+            states = matrix(archive, "observations")
+            final_rows = ogbench_final_rows(archive, len(states))
+            boundaries = np.r_[0, np.flatnonzero(final_rows) + 1]
 
-        states = matrix(archive, "states")
-        boundaries = offsets(archive["trajectory_offsets"], len(states))
         successful = (
             flags(archive, "success", len(boundaries) - 1)
             if "success" in archive else np.ones(len(boundaries) - 1, dtype=np.bool_)

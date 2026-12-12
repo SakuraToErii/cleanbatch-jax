@@ -1,3 +1,4 @@
+# Use a separate OGBench archive of expert trajectories for the target task.
 expert_path = "data/expert.npz"
 dataset_path = "data/unlabeled.npz"
 output_path = "runs/labels/reload.npz"

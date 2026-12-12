@@ -31,23 +31,28 @@ TensorBoard records `rnd/prediction_error` for the latest fresh batch and `rnd/p
 
 ## Label an offline pool
 
-Supply one training pool and a separate source of expert transitions. Select experts independently of the held-out evaluation episodes. The example uses the raw OGBench PointMaze medium stitch archive and successful task 1 demonstrations.
+Both ReLOAD presets use [OGBench recordings](https://github.com/seohongpark/ogbench/blob/master/ogbench/utils.py#L14-L86) as the default expert format. Pass a separate file of training demonstrations for the target task. The loader detects the format from the arrays in each file.
+
+The example pairs a PointMaze medium stitch pool with task 1 experts.
 
 ```sh
 uv run python tools/relabel_reload.py --config configs/reload.toml \
-  --dataset-path data/pointmaze-medium-stitch-v0.npz --expert-path data/train.npz
+  --dataset-path data/pointmaze-medium-stitch-v0.npz --expert-path data/expert.npz
 uv run python tools/relabel_reload.py --config configs/reload_bayesian.toml \
-  --dataset-path data/pointmaze-medium-stitch-v0.npz --expert-path data/train.npz
+  --dataset-path data/pointmaze-medium-stitch-v0.npz --expert-path data/expert.npz
 ```
 
 Each run replaces its configured output atomically. Choose a separate `--output-path` per dataset and label seed. Keep `--label-seed` fixed when comparing downstream policy seeds.
 
 | NPZ input | Required arrays | Optional fields |
 | --- | --- | --- |
-| Explicit pool | `observations[N,D]`, `actions[N,A]`, `next_observations[N,D]` | `terminated[N]`, `truncated[N]`, `episode_offsets`, `rewards[N]` |
-| Raw OGBench pool | `observations[M,D]`, `actions[M,A]`, `terminals[M]` | Compact OGBench API files can also provide `valids[M]` |
-| Packed demonstrations | `states[M,D]`, `trajectory_offsets` | `success` per trajectory, `split="train"` |
+| OGBench experts (default) | `observations[M,D]`, `terminals[M]` | Compact API `valids[M]`, optional per-trajectory `success`, `split="train"` |
+| cf-fql demonstrations | `states[M,D]`, `trajectory_offsets` | `success` per trajectory, `split="train"` |
 | Paired demonstrations | `observations[N,D]`, `next_observations[N,D]` | `valids[N]`, `success[N]`, `split="train"` |
+| Raw OGBench pool | `observations[M,D]`, `actions[M,A]`, `terminals[M]` | Compact OGBench API files can also provide `valids[M]` |
+| Explicit pool | `observations[N,D]`, `actions[N,A]`, `next_observations[N,D]` | `terminated[N]`, `truncated[N]`, `episode_offsets`, `rewards[N]` |
+
+OGBench `terminals` mark recording boundaries. Task success is a separate signal. The expert loader reads only states and selection metadata, so you can omit actions. A file without `success` supplies every trajectory as an expert. Use a curated file in that case. To include mixed outcomes, add one binary `success` flag per trajectory. The loader keeps successful trajectories and forms pairs within each one.
 
 For paired demonstrations, the loader keeps rows where every supplied flag (`valids`, `success`) is true. With both flags omitted, it keeps all pairs.
 
