@@ -527,6 +527,8 @@ def train(config: Args) -> list[Path]:
     rollout_steps = config.num_envs * config.num_steps
     if config.total_timesteps < rollout_steps or rollout_steps % config.num_minibatches:
         raise ConfigError("PPO needs a whole rollout and a rollout size divisible by num_minibatches")
+    if config.norm_adv and rollout_steps // config.num_minibatches < 2:
+        raise ConfigError("norm_adv requires at least 2 samples per minibatch")
     if min(config.learning_rate, config.adam_eps, config.max_grad_norm, config.obs_clip, config.reward_clip) <= 0:
         raise ConfigError("Learning rate, Adam epsilon, gradient norm limit and normalization clips must be positive")
     if not 0 <= config.gamma <= 1 or not 0 <= config.gae_lambda <= 1:

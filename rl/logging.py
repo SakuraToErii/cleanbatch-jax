@@ -145,6 +145,8 @@ def create_run_loggers[Config](
     output_dir: str | Path = "runs",
 ) -> list[RunLogger]:
     """Create per-seed loggers; multi-seed groups get a unique directory and manifest."""
+    if getattr(config, "seeds", ""):
+        config = replace(config, seeds="")
     if len(seeds) == 1:
         seed = seeds[0]
         return [
