@@ -35,6 +35,11 @@ class ExampleConfig:
     horizon: int | None = None
 
 
+@dataclass
+class SeededConfig:
+    seed: int = 0
+
+
 def test_config_inheritance_cli_and_round_trip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     first_base = tmp_path / "first.toml"
     second_base = tmp_path / "second.toml"
@@ -297,11 +302,11 @@ def test_resolve_env_threads_supports_python_312_without_process_cpu_count(monke
     assert resolve_env_threads(0, async_eval=True) == 1
 
 
-def test_two_multiseed_groups_sharing_output_dir_keep_distinct_manifests(tmp_path: Path) -> None:
-    @dataclass
-    class SeededConfig:
-        seed: int = 0
-
+def test_two_multiseed_groups_sharing_output_dir_keep_distinct_manifests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for variable in ("EXP_SEEDS", "EXP_RUN_DIR", "EXP_OUTPUTS"):
+        monkeypatch.delenv(variable, raising=False)
     with ExitStack() as resources:
         first_group = create_run_loggers(resources, SeededConfig(), (0, 1), run_name="ppo", output_dir=tmp_path)
         second_group = create_run_loggers(resources, SeededConfig(), (2, 3), run_name="td3", output_dir=tmp_path)
@@ -309,6 +314,7 @@ def test_two_multiseed_groups_sharing_output_dir_keep_distinct_manifests(tmp_pat
     second_dir = second_group[0].directory.parent
     assert first_dir != second_dir
     assert first_dir.parent == tmp_path and second_dir.parent == tmp_path
+    assert not (tmp_path / "exp_seeds.json").exists()
     assert tomllib.loads((first_group[1].directory / "config.toml").read_text()) == {"seed": 1}
     assert json.loads((first_dir / "exp_seeds.json").read_text()) == {
         "schema": 1, "seeds": [{"seed": 0, "dir": "s0"}, {"seed": 1, "dir": "s1"}]
@@ -316,6 +322,49 @@ def test_two_multiseed_groups_sharing_output_dir_keep_distinct_manifests(tmp_pat
     assert json.loads((second_dir / "exp_seeds.json").read_text()) == {
         "schema": 1, "seeds": [{"seed": 2, "dir": "s2"}, {"seed": 3, "dir": "s3"}]
     }
+
+
+@pytest.mark.parametrize(
+    ("exp_outputs", "uses_out_subdirectory"),
+    [
+        pytest.param("runs", False, id="pod-outputs"),
+        pytest.param("", False, id="pod-empty-outputs"),
+        pytest.param(None, True, id="exp-local"),
+    ],
+)
+def test_packed_expctl_multiseed_writes_root_manifest_and_isolates_jobs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exp_outputs: str | None,
+    uses_out_subdirectory: bool,
+) -> None:
+    """Packed expctl runs must publish one root seed manifest under the job output root."""
+    standalone_output_root = tmp_path / "standalone"
+    if exp_outputs is None:
+        monkeypatch.delenv("EXP_OUTPUTS", raising=False)
+    else:
+        monkeypatch.setenv("EXP_OUTPUTS", exp_outputs)
+
+    run_manifests = []
+    for seeds in ((0, 4), (2, 3)):
+        run_directory = tmp_path / f"job_{seeds[0]}"
+        output_root = run_directory / "out" if uses_out_subdirectory else run_directory
+        monkeypatch.setenv("EXP_SEEDS", ",".join(map(str, seeds)))
+        monkeypatch.setenv("EXP_RUN_DIR", str(run_directory))
+        with ExitStack() as resources:
+            create_run_loggers(resources, SeededConfig(), seeds, run_name="ppo", output_dir=standalone_output_root)
+        run_manifests.append((output_root, seeds))
+
+    for output_root, seeds in run_manifests:
+        manifest = json.loads((output_root / "exp_seeds.json").read_text(encoding="utf-8"))
+        assert manifest["schema"] == 1
+        assert [entry["seed"] for entry in manifest["seeds"]] == list(seeds)
+        for entry in manifest["seeds"]:
+            seed_directory = output_root / entry["dir"]
+            assert not Path(entry["dir"]).is_absolute() and seed_directory.resolve().is_relative_to(output_root)
+            assert tomllib.loads((seed_directory / "config.toml").read_text(encoding="utf-8")) == {"seed": entry["seed"]}
+            assert list(seed_directory.glob("events.out.tfevents.*"))
+    assert not standalone_output_root.exists()
 
 
 def test_evaluation_caps_episodes_when_training_disables_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:

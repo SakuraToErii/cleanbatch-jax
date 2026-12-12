@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 import re
 import time
 from collections.abc import Sequence
@@ -155,6 +156,14 @@ def create_run_loggers[Config](
             )
         ]
     output_root = Path(output_dir)
+    expctl_run_directory = os.environ.get("EXP_RUN_DIR")
+    expctl_output_root = None
+    if expctl_run_directory and os.environ.get("EXP_SEEDS"):
+        expctl_output_root = Path(expctl_run_directory)
+        # expctl sets EXP_RUN_DIR to the Pod output mount or the local run parent.
+        if "EXP_OUTPUTS" not in os.environ:
+            expctl_output_root /= "out"
+        output_root = expctl_output_root
     output_root.mkdir(parents=True, exist_ok=True)
     sanitized_name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", run_name)[:100]
     group_directory = Path(mkdtemp(prefix=f"{sanitized_name}__", dir=output_root))
@@ -169,7 +178,7 @@ def create_run_loggers[Config](
         )
         for seed in seeds
     ]
-    write_exp_seeds_manifest(group_directory, loggers)
+    write_exp_seeds_manifest(expctl_output_root or group_directory, loggers)
     return loggers
 
 
