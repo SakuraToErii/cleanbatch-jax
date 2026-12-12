@@ -1,0 +1,9 @@
+base = "td3.toml"
+exp_name = "td3_rnd"
+
+rnd_type = "standard"
+rnd_coef = 0.1
+rnd_hidden = 256
+rnd_embedding_dim = 32
+rnd_lr = 1e-4
+rnd_batch_size = 32

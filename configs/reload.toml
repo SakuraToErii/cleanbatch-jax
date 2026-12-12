@@ -1,0 +1,16 @@
+expert_path = "data/expert.npz"
+dataset_path = "data/unlabeled.npz"
+output_path = "runs/labels/reload.npz"
+
+label_seed = 42
+rnd_type = "standard"
+rnd_hidden = 256
+rnd_embedding_dim = 32
+rnd_lr = 1e-3
+rnd_batch_size = 32
+rnd_updates = 200
+normalize_inputs = true
+
+reward_transform = "exponential"
+reward_alpha = 10.0
+reward_beta = 5.0

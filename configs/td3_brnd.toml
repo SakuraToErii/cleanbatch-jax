@@ -1,0 +1,3 @@
+base = "td3_rnd.toml"
+exp_name = "td3_brnd"
+rnd_type = "bayesian"

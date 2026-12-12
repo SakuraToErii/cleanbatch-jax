@@ -1,0 +1,3 @@
+base = "reload.toml"
+rnd_type = "bayesian"
+output_path = "runs/labels/reload_bayesian.npz"
