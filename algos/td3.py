@@ -40,6 +40,7 @@ from rl.logging import RunLogger, TrainingTimer, create_run_loggers
 from rl.replay import ReplayState, init_replay, sample_batch, write_batch
 
 METRIC_INTERVAL = 1_000
+REWARD_COL, BOOTSTRAP_COL, NEXT_OBS_START = range(3)
 
 
 @dataclass(kw_only=True)
@@ -248,8 +249,8 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             buffer: ReplayState, obs: Array, actions: Array, rows: Array,
         ) -> tuple[ReplayState, Array]:
             count = len(rows)
-            rewards, not_done = rows[:, 0], rows[:, 1]
-            successors = rows[:, 2:]
+            rewards, not_done = rows[:, REWARD_COL], rows[:, BOOTSTRAP_COL]
+            successors = rows[:, NEXT_OBS_START:]
             buffer = write_batch(buffer, obs[:count], actions[:count], rewards, not_done, successors)
             return buffer, successors
 
@@ -298,9 +299,8 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             validation = evaluator.collect(wait=True)
             assert validation is not None
             step, results = validation
+            timer.report_eval(step, evaluator.wait_seconds)
             for seed_index, (logger, result) in enumerate(zip(loggers, results, strict=True)):
-                if config.profile:
-                    logger.scalar("perf/eval_wait_ms", evaluator.wait_seconds * 1000, step)
                 logger.validation(step, result, unstack_seed(actor, seed_index))
 
         lane_ids = np.arange(lane_count, dtype=np.intp).reshape(seed_count, config.num_envs)
@@ -339,10 +339,10 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             )
             timer.lap("env_step")
             # Upload one FP32 block and unpack inside the replay JIT before any lane resets.
-            rows = np.empty((len(rewards), 2 + environment.obs_dim), dtype=np.float32)
-            rows[:, 0] = rewards
-            rows[:, 1] = ~terminated
-            rows[:, 2:] = next_obs
+            rows = np.empty((len(rewards), NEXT_OBS_START + environment.obs_dim), dtype=np.float32)
+            rows[:, REWARD_COL] = rewards
+            rows[:, BOOTSTRAP_COL] = ~terminated
+            rows[:, NEXT_OBS_START:] = next_obs
             replay, device_next_obs = write_replay(
                 replay, device_observations, actions, jax.device_put(rows.reshape(seed_count, active_count, -1), device)
             )
@@ -363,10 +363,10 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                     episode_returns[seed_index, lane_index] = 0
                     episode_lengths[seed_index, lane_index] = 0
                 if step < config.total_timesteps:
-                    observations = next_obs.astype(np.float32)
+                    observations = rows[:, NEXT_OBS_START:].copy()
                     observations[ended] = reset_obs
                     device_observations = jax.device_put(observations.reshape(seed_count, config.num_envs, -1), device)
-            elif active_count == config.num_envs and step < config.total_timesteps:
+            elif step < config.total_timesteps:
                 device_observations = device_next_obs
 
             training_transitions = max(0, step - max(previous_step, config.learning_starts))

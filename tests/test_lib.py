@@ -363,6 +363,20 @@ def test_masked_seed_without_observations_keeps_identity_transform() -> None:
     assert normalizer.state_dict(0)["count"] == 2
 
 
+@pytest.mark.parametrize("batched", [False, True])
+def test_masked_observations_are_excluded_before_squaring(batched: bool) -> None:
+    """Squaring excluded observations used to overflow during sparse resets."""
+    normalizer = WelfordNorm(1, seed_count=1 if batched else None)
+    observations = np.array([[1.0], [1e200], [3.0]])
+    mask = np.array([True, False, True])
+    if batched:
+        observations, mask = observations[None], mask[None]
+    with np.errstate(over="raise"):
+        normalizer.update_batch(observations, mask=mask)
+    np.testing.assert_array_equal(normalizer.mean, 2.0)
+    np.testing.assert_array_equal(normalizer.m2, 2.0)
+
+
 def test_invalid_return_shapes_leave_all_seeds_untouched() -> None:
     """One-dimensional inputs could broadcast rewards or clear whole seeds."""
     normalizer = RunningReturnNorm(2, gamma=0.5, seed_count=2)
@@ -444,11 +458,13 @@ def test_steady_throughput_excludes_warmup_and_trainer_compilation(tmp_path: Pat
         timer.begin()
         timer.lap("update", ())
         timer.report(4, learning=True)
+        timer.report_eval(4, 0.125)
         timer.report(5, learning=True)
         timer.report(6, learning=True)
     events = EventAccumulator(str(logger.directory)).Reload()
     if profile:
         assert [e.value for e in events.Scalars("perf/setup_compile_ms")] == [250]
+        assert [(e.step, e.value) for e in events.Scalars("perf/eval_wait_ms")] == [(4, 125)]
         assert [e.value for e in events.Scalars("perf/compile_ms")] == [0, 0, 500, 0, 0, 0]
     else:
         synchronize.assert_not_called()

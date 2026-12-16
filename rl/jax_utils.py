@@ -201,19 +201,33 @@ class WelfordNorm:
             or batch.shape[-1] != self.mean.shape[-1]
         ):
             raise ValueError(f"Unexpected observation batch shape {batch.shape} for mean {self.mean.shape}")
+        if mask is not None:
+            if mask.shape != batch.shape[:-1] or mask.dtype != np.bool_:
+                raise ValueError("Expected one boolean observation mask per lane")
+            if mask.ndim == 1:
+                batch, mask = batch[mask], None
         if batch.shape[-2] == 0:
             return
-        if mask is None:
+        if mask is None or mask.all():
             batch_count = batch.shape[-2]
             batch_mean = batch.mean(axis=-2)
             batch_m2 = np.square(batch - batch_mean[..., None, :]).sum(axis=-2)
         else:
-            if mask.shape != batch.shape[:-1] or mask.dtype != np.bool_:
-                raise ValueError("Expected one boolean observation mask per lane")
-            batch_count = mask.sum(axis=-1, keepdims=True)
-            selected = mask[..., None]
-            batch_mean = batch.sum(axis=-2, where=selected) / np.maximum(batch_count, 1)
-            batch_m2 = np.square(batch - batch_mean[..., None, :]).sum(axis=-2, where=selected)
+            # nonzero groups selected lanes by seed. Skip empty groups when finding each sum's start.
+            seeds, lanes = np.nonzero(mask)
+            if not seeds.size:
+                return
+            selected = batch[seeds, lanes]
+            counts = np.bincount(seeds, minlength=len(batch))
+            active = counts > 0
+            starts = (counts.cumsum() - counts)[active]
+            batch_count = counts[:, None]
+            batch_mean = self.mean.copy()
+            batch_mean[active] = np.add.reduceat(selected, starts, axis=0) / batch_count[active]
+            batch_m2 = np.zeros_like(self.m2)
+            deviations = selected - batch_mean[seeds]
+            batch_m2[active] = np.add.reduceat(np.square(deviations), starts, axis=0)
+
         previous = self.count[..., None]
         total = previous + batch_count
         delta = batch_mean - self.mean

@@ -393,9 +393,8 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             validation = evaluator.collect(wait=True)
             assert validation is not None
             step, results = validation
+            timer.report_eval(step, evaluator.wait_seconds)
             for seed_index, (logger, result) in enumerate(zip(loggers, results, strict=True)):
-                if config.profile:
-                    logger.scalar("perf/eval_wait_ms", evaluator.wait_seconds * 1000, step)
                 logger.validation(
                     step, result, unstack_seed(actor, seed_index), obs_norm_state=norm_states[seed_index]
                 )

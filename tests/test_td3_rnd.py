@@ -39,12 +39,12 @@ def test_vmap_and_deployed_policies_use_native_rewards(
     mode = load_config(td3_rnd.Args, [f"configs/{preset}.toml"]).rnd_type
     config = replace(settings, env_id=asymmetric_env, rnd_type=mode, seeds="7,9", utd=1.5)
     packed = td3_rnd.train(replace(config, vmap_seeds=True, profile=True))
-    check_performance(packed[0], seed_count=2, phases={"replay", "update", "rnd"})
     serial = td3_rnd.train(config)
     check_performance(serial[0], seed_count=1, phases=set())
     device = jax.devices("cpu")[0]
     tags = {"rnd/prediction_error", "rnd/intrinsic_reward", "rnd/predictor_updates", "train/episodic_return"}
     for seed, directory, reference in zip((7, 9), packed, serial, strict=True):
+        check_performance(directory, seed_count=2, phases={"replay", "update", "rnd"})
         final, best = check_artifacts(directory, steps=[9, 13], tags=tags, seed=seed)
         events = EventAccumulator(str(directory)).Reload()
         assert [event.value for event in events.Scalars("rnd/predictor_updates")] == [2, 3]

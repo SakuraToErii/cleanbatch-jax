@@ -217,6 +217,11 @@ class TrainingTimer:
                 logger.scalar(f"perf/{name}", value, step)
         self.compile_seconds = 0.0
 
+    def report_eval(self, step: int, wait_seconds: float) -> None:
+        if self.profile:
+            for logger in self.loggers:
+                logger.scalar("perf/eval_wait_ms", wait_seconds * 1000, step)
+
 
 def create_run_loggers[Config](
     resources: ExitStack,
