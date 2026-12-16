@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from algos import ppo
 from rl.checkpoint import load_checkpoint
@@ -17,7 +18,7 @@ from rl.config import ConfigError
 from rl.envs import ActionBounds, lane_reset_generators, make_vector_env
 from rl.eval import evaluate_batch
 from rl.jax_utils import split_seed_keys, stack_pytrees
-from tests.conftest import CheckArtifacts
+from tests.conftest import CheckArtifacts, check_performance
 
 PPO_TAGS = {
     "eval/return_mean", "eval/return_std", "train/episodic_return", "train/episodic_length",
@@ -67,9 +68,23 @@ def test_ppo_train_and_reload(
             np.testing.assert_allclose(tested.returns, reported, atol=1e-5, rtol=0)
 
 
+def test_ppo_reports_incomplete_rollout_budget(ppo_config: ppo.Args, caplog: pytest.LogCaptureFixture) -> None:
+    """A partial rollout used to disappear silently from the requested training budget."""
+    directory, = ppo.train(replace(ppo_config, total_timesteps=17, profile=True))
+    check_performance(directory, seed_count=1, phases={"collection", "update"})
+    assert "17" in caplog.text and "16" in caplog.text
+    events = EventAccumulator(str(directory)).Reload()
+    for name, value in (
+        ("requested_timesteps", 17), ("effective_timesteps", 16), ("discarded_timesteps", 1), ("num_rollouts", 2)
+    ):
+        assert [(e.step, e.value) for e in events.Scalars(f"budget/{name}")] == [(0, value)]
+    assert json.loads((directory / "eval.json").read_text())["final"]["step"] == 16
+
+
 def test_ppo_vmap_matches_single_seed(ppo_config: ppo.Args, tmp_path: Path) -> None:
     config = replace(ppo_config, async_eval=False, eval_freq=0)
     packed = ppo.train(replace(config, seeds="7,9", vmap_seeds=True, output_dir=str(tmp_path / "packed")))
+    check_performance(packed[0], seed_count=2, phases=set())
     serial = ppo.train(replace(config, seeds="7,9", output_dir=str(tmp_path / "serial")))
     device = jax.devices("cpu")[0]
     actors = [load_checkpoint(path / "final.npz", device) for path in packed]

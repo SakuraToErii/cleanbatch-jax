@@ -5,7 +5,6 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from time import perf_counter
 from typing import NamedTuple, Protocol
 
 import jax
@@ -38,9 +37,11 @@ from rl.jax_utils import (
     stack_pytrees,
     unstack_seed,
 )
-from rl.logging import RunLogger, create_run_loggers
+from rl.logging import RunLogger, TrainingTimer, create_run_loggers
 from rl.replay import ReplayState, init_replay, sample_batch, write_batch
 from rl.rnd import RNDState, RNDType, init_rnd, rnd_error, rnd_update, validate_rnd
+
+METRIC_INTERVAL = 1_000
 
 
 @dataclass(kw_only=True)
@@ -75,6 +76,7 @@ class Args:
     device: str = "auto"
     strict_fp32: bool = True
     async_eval: bool = True
+    profile: bool = False
     env_threads: int = 0
     max_episode_steps: int | None = None
     eval_max_episode_steps: int | None = None
@@ -308,6 +310,7 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             config.env_id, num_envs=lane_count, backend=config.backend, num_threads=env_threads,
             max_episode_steps=config.max_episode_steps,
         )) as environment,
+        TrainingTimer(loggers, profile=config.profile, steady_interval=METRIC_INTERVAL) as timer,
         AsyncEvaluator(
             config.env_id, backend=config.backend, num_seeds=seed_count, eval_seed=config.eval_seed,
             eval_episodes=config.eval_episodes, test_seed=config.test_seed, test_episodes=config.test_episodes,
@@ -343,7 +346,17 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             lambda: init_replay(config.buffer_size, environment.obs_dim, environment.action_dim, device),
             axis_size=seed_count,
         ))()
-        write_replay = jax.jit(jax.vmap(write_batch), donate_argnums=(0,))
+
+        def store_transitions(
+            buffer: ReplayState, obs: Array, actions: Array, rows: Array,
+        ) -> tuple[ReplayState, Array, Array]:
+            count = len(rows)
+            rewards, not_done = rows[:, 0], rows[:, 1]
+            successors = rows[:, 3:]
+            buffer = write_batch(buffer, obs[:count], actions[:count], rewards, not_done, successors)
+            return buffer, successors, rows[:, 2].astype(jnp.bool_)
+
+        write_replay = jax.jit(jax.vmap(store_transitions), donate_argnums=(0,))
         run_updates = make_update_function(config, bounds)
         action_shape = (config.num_envs, environment.action_dim)
 
@@ -389,6 +402,8 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             assert validation is not None
             step, results = validation
             for seed_index, (logger, result) in enumerate(zip(loggers, results, strict=True)):
+                if config.profile:
+                    logger.scalar("perf/eval_wait_ms", evaluator.wait_seconds * 1000, step)
                 logger.validation(step, result, unstack_seed(actor, seed_index))
 
         lane_ids = np.arange(lane_count, dtype=np.intp).reshape(seed_count, config.num_envs)
@@ -404,12 +419,13 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
         next_metric_step = 0
         next_eval_step = config.eval_freq
         validation_actor: Weights | None = None
-        training_started_at = perf_counter()
+        timer.start((state, replay, novelty, device_observations))
 
         for previous_step in range(0, config.total_timesteps, config.num_envs):
             active_count = min(config.num_envs, config.total_timesteps - previous_step)
             step = previous_step + active_count
             active_ids = lane_ids[:, :active_count].ravel()
+            timer.begin()
             if step <= config.learning_starts:
                 actions, action_keys = sample_warmup(action_keys)
             elif previous_step >= config.learning_starts:
@@ -419,32 +435,31 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                 actions, action_keys = explore_mixed(
                     state.actor, device_observations, action_keys, jax.device_put(training_mask, device)
                 )
-            if active_count < config.num_envs:
-                actions = actions[:, :active_count]
-            host_actions = finite_actions(actions, "TD3")
+            host_actions = finite_actions(actions, "TD3")[:, :active_count]
+            timer.lap("action")
             next_obs, rewards, terminated, truncated, _ = environment.step_subset(
                 active_ids, host_actions.reshape(-1, environment.action_dim)
             )
-            next_observations = next_obs.astype(np.float32).reshape(seed_count, active_count, environment.obs_dim)
-            device_next_obs = jax.device_put(next_observations, device)
+            timer.lap("env_step")
+            # Upload one FP32 block and unpack inside the replay JIT before any lane resets.
+            rows = np.empty((len(rewards), 3 + environment.obs_dim), dtype=np.float32)
+            rows[:, 0] = rewards
+            rows[:, 1] = ~terminated
+            done = terminated | truncated
+            rows[:, 2] = done
+            rows[:, 3:] = next_obs
+            replay, device_next_obs, device_done = write_replay(
+                replay, device_observations, actions, jax.device_put(rows.reshape(seed_count, active_count, -1), device)
+            )
+            timer.lap("replay", (replay, device_next_obs, device_done))
             if novelty is not None:
                 novelty, fresh_errors = observe(
-                    novelty, device_next_obs,
-                    jax.device_put((terminated | truncated).reshape(seed_count, active_count), device),
-                    previous_step % config.rnd_batch_size,
+                    novelty, device_next_obs, device_done, previous_step % config.rnd_batch_size,
                 )
-            replay_obs = device_observations if active_count == config.num_envs else device_observations[:, :active_count]
-            replay = write_replay(
-                replay,
-                replay_obs,
-                actions,
-                jax.device_put(rewards.astype(np.float32).reshape(seed_count, active_count), device),
-                jax.device_put((~terminated).astype(np.float32).reshape(seed_count, active_count), device),
-                device_next_obs,
-            )
+                timer.lap("rnd", (novelty, fresh_errors))
             episode_returns[:, :active_count] += rewards.reshape(seed_count, active_count)
             episode_lengths[:, :active_count] += 1
-            ended = np.flatnonzero(terminated | truncated)
+            ended = np.flatnonzero(done)
             if ended.size:
                 reset_ids = active_ids[ended]
                 reset_obs = environment.reset_sims(
@@ -458,20 +473,24 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                     episode_returns[seed_index, lane_index] = 0
                     episode_lengths[seed_index, lane_index] = 0
                 if step < config.total_timesteps:
-                    observations = next_observations.copy()
-                    observations.reshape(-1, environment.obs_dim)[ended] = reset_obs
-                    device_observations = jax.device_put(observations, device)
+                    observations = next_obs.astype(np.float32)
+                    observations[ended] = reset_obs
+                    device_observations = jax.device_put(observations.reshape(seed_count, config.num_envs, -1), device)
             elif active_count == config.num_envs and step < config.total_timesteps:
                 device_observations = device_next_obs
 
             training_transitions = max(0, step - max(previous_step, config.learning_starts))
             num_updates, update_credit = divmod(update_credit + training_transitions * utd.numerator, utd.denominator)
             validation_due = step == config.total_timesteps or (config.eval_freq > 0 and step >= next_eval_step)
+            report_due = validation_due
             if num_updates:
+                timer.begin()
                 state, metrics = run_updates(state, replay, num_updates, novelty)
+                timer.lap("update", (state, metrics))
                 first_actor_update = updates_total < config.policy_freq <= updates_total + num_updates
                 updates_total += num_updates
-                if step >= next_metric_step or first_actor_update or validation_due:
+                report_due = validation_due or step >= next_metric_step or first_actor_update
+                if report_due:
                     host_metrics = jax.device_get(metrics)
                     for seed_index, logger in enumerate(loggers):
                         logger.scalar("train/critic_loss", host_metrics.critic_loss[seed_index], step)
@@ -480,16 +499,16 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                             logger.scalar("rnd/intrinsic_reward", host_metrics.intrinsic_reward[seed_index], step)
                         if host_metrics.actor_updates[seed_index]:
                             logger.scalar("train/actor_loss", host_metrics.actor_loss[seed_index], step)
-                    next_metric_step = step + 1000
+                    next_metric_step = step + METRIC_INTERVAL
 
+            if report_due:
+                timer.report(step, learning=updates_total >= config.policy_freq)
             if validation_due:
                 if novelty is not None:
                     errors, updates = jax.device_get((fresh_errors, novelty.model.step))
                     for logger, error, update in zip(loggers, errors, updates, strict=True):
                         logger.scalar("rnd/prediction_error", error, step)
                         logger.scalar("rnd/predictor_updates", update, step)
-                for logger in loggers:
-                    logger.scalar("perf/steps_per_second", step / (perf_counter() - training_started_at), step)
                 if validation_actor is not None:
                     collect_validation(validation_actor)
                 # The learner donates its buffers while the evaluator reads this snapshot.

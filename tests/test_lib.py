@@ -4,10 +4,12 @@ import json
 import os
 import shlex
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
@@ -15,13 +17,33 @@ import numpy as np
 import pytest
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-from rl import envs, eval as eval_module
+from rl import envs
+from rl import eval as eval_module
 from rl.checkpoint import load_checkpoint, save_checkpoint
-from rl.config import ConfigError, load_config, load_toml_file, parse_cli, parse_seed_spec, to_toml
-from rl.envs import ActionBounds, GymnasiumBackend, make_vector_env, register_backend, resolve_env_threads
+from rl.config import (
+    ConfigError,
+    load_config,
+    load_toml_file,
+    parse_cli,
+    parse_seed_spec,
+    to_toml,
+)
+from rl.envs import (
+    ActionBounds,
+    GymnasiumBackend,
+    make_vector_env,
+    register_backend,
+    resolve_env_threads,
+)
 from rl.eval import AsyncEvaluator, EvaluationResult, evaluate_batch
 from rl.jax_utils import PRNG_IMPL, RunningReturnNorm, WelfordNorm
-from rl.logging import EventWriter, RunLogger, create_run_loggers, write_exp_seeds_manifest
+from rl.logging import (
+    EventWriter,
+    RunLogger,
+    TrainingTimer,
+    create_run_loggers,
+    write_exp_seeds_manifest,
+)
 from rl.replay import init_replay, sample_batch, write_batch
 
 
@@ -170,6 +192,88 @@ def test_evaluation_seed_order_survives_wave_and_lane_compaction(asymmetric_env:
     assert len(set(compacted[0].returns)) > 1
 
 
+def test_validation_and_test_use_separate_fixed_policy_shapes(asymmetric_env: str) -> None:
+    shapes: set[tuple[int, ...]] = set()
+
+    def policy(observations: np.ndarray) -> np.ndarray:
+        shapes.add(observations.shape)
+        return np.broadcast_to(np.array([-1, 0.9, 4, 0], dtype=np.float32), (*observations.shape[:-1], 4))
+
+    with AsyncEvaluator(
+        asymmetric_env, backend="gym", num_seeds=2, eval_seed=12, test_seed=12,
+        eval_episodes=2, test_episodes=5, max_episode_steps=None, num_threads=1, asynchronous=True,
+    ) as evaluator:
+        evaluator.validate(10, policy)
+        _, validation = evaluator.collect(wait=True)
+        assert shapes == {(2, 2, 2)}
+        shapes.clear()
+        final, _ = evaluator.finish(policy)
+        assert shapes == {(2, 5, 2)}
+    for small, large in zip(validation, final, strict=True):
+        assert small.returns == large.returns[:2]
+
+
+@pytest.mark.parametrize("reward", [np.nan, np.inf, np.finfo(np.float64).max])
+def test_evaluation_rejects_nonfinite_returns_before_selection(
+    monkeypatch: pytest.MonkeyPatch, reward: float,
+) -> None:
+    """A nonfinite first validation used to stay best until JSON serialization failed."""
+    with closing(make_vector_env("Pendulum-v1", num_envs=4, max_episode_steps=3)) as env:
+        step = env.step_subset
+
+        def inject(ids: np.ndarray, actions: np.ndarray) -> envs.StepBatch:
+            result = step(ids, actions)
+            result[1][3] = reward
+            return result
+
+        monkeypatch.setattr(env, "step_subset", inject)
+        expected_step = 2 if np.isfinite(reward) else 1
+        with pytest.raises(FloatingPointError, match=rf"seed=12.*policy_index=1.*episode=2.*step={expected_step}"):
+            evaluate_batch(env, lambda obs: np.zeros((*obs.shape[:-1], 1)), num_seeds=2, seed=12, episodes=2)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_evaluation_wait_covers_submission_and_collection_per_validation(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool,
+) -> None:
+    # Give submission and collection distinct durations, then run a fresh validation.
+    clock = iter([0.0, 2.0, 10.0, 13.0, 20.0, 21.0, 22.0, 22.0])
+    monkeypatch.setattr(eval_module, "perf_counter", clock.__next__)
+    with AsyncEvaluator(
+        "Pendulum-v1", backend="gym", num_seeds=1, eval_seed=0, test_seed=1, eval_episodes=1,
+        test_episodes=1, max_episode_steps=1, num_threads=1, asynchronous=asynchronous,
+    ) as evaluator:
+        for step, expected in ((1, 5.0), (2, 1.0)):
+            evaluator.validate(step, lambda obs: np.zeros((*obs.shape[:-1], 1)))
+            assert evaluator.collect(wait=True)[0] == step
+            assert evaluator.wait_seconds == expected
+
+
+def test_failed_async_validation_allows_the_next_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    def policy(observations: np.ndarray) -> np.ndarray:
+        return np.zeros((*observations.shape[:-1], 1))
+
+    with AsyncEvaluator(
+        "Pendulum-v1", backend="gym", num_seeds=1, eval_seed=0, test_seed=1, eval_episodes=2,
+        test_episodes=1, max_episode_steps=1, num_threads=1, asynchronous=True,
+    ) as evaluator:
+        step = evaluator.backend.step_subset
+
+        def huge_rewards(ids: np.ndarray, actions: np.ndarray) -> envs.StepBatch:
+            result = step(ids, actions)
+            result[1][:] = np.finfo(np.float64).max
+            return result
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(evaluator.backend, "step_subset", huge_rewards)
+            evaluator.validate(1, policy)
+            with pytest.raises(FloatingPointError, match="statistics"):
+                evaluator.collect(wait=True)
+        evaluator.validate(2, policy)
+        step_number, results = evaluator.collect(wait=True)
+        assert step_number == 2 and np.isfinite(results[0].mean)
+
+
 def test_replay_ring_wrap_and_sample() -> None:
     device = jax.devices("cpu")[0]
 
@@ -226,6 +330,51 @@ def test_normalization_fp64_merge_and_state_validation() -> None:
     np.testing.assert_array_equal(rewards.returns, [1.0, 4.0])
 
 
+def test_batched_normalization_isolates_seeds_and_sparse_resets() -> None:
+    observations = np.arange(18, dtype=np.float64).reshape(3, 3, 2) + 1e6
+    done = np.array([[True, False, True], [False, False, False], [False, True, False]])
+    resets = observations + 50.0
+    obs_norm = WelfordNorm(2, seed_count=3)
+    obs_norm.update_batch(observations)
+    obs_norm.update_batch(resets, mask=done)
+    reward_norm = RunningReturnNorm(3, gamma=0.5, seed_count=3)
+    rewards = observations[..., 0] - 1e6
+    reward_norm.normalize(rewards, done)
+    normalized = reward_norm.normalize(rewards + 1, ~done)
+    for index, mask in enumerate(done):
+        samples = np.concatenate((observations[index], resets[index, mask]))
+        snapshot = obs_norm.state_dict(index)
+        assert snapshot["count"] == len(samples)
+        restored = WelfordNorm(2)
+        restored.load_state_dict(snapshot)
+        np.testing.assert_array_equal(restored.statistics(), obs_norm.statistics()[index])
+        np.testing.assert_allclose(restored.mean, samples.mean(axis=0), rtol=0, atol=1e-9)
+        np.testing.assert_allclose(restored.statistics()[1], 1 / samples.std(axis=0, ddof=1), rtol=1e-6)
+        serial = RunningReturnNorm(3, gamma=0.5)
+        serial.normalize(rewards[index], mask)
+        np.testing.assert_array_equal(normalized[index], serial.normalize(rewards[index] + 1, ~mask))
+
+
+def test_masked_seed_without_observations_keeps_identity_transform() -> None:
+    """An empty reset mask changed the initial scale for a seed with no samples."""
+    normalizer = WelfordNorm(1, seed_count=2, eps=0.01)
+    normalizer.update_batch(np.ones((2, 2, 1)), mask=np.array([[True, True], [False, False]]))
+    np.testing.assert_array_equal(normalizer.statistics()[1], [[0.0], [1.0]])
+    assert normalizer.state_dict(0)["count"] == 2
+
+
+def test_invalid_return_shapes_leave_all_seeds_untouched() -> None:
+    """One-dimensional inputs could broadcast rewards or clear whole seeds."""
+    normalizer = RunningReturnNorm(2, gamma=0.5, seed_count=2)
+    rewards = np.array([[1.0, 2.0], [3.0, 4.0]])
+    dones = np.array([[True, False], [False, True]])
+    for bad_rewards, bad_dones in ((rewards[0], dones), (rewards, dones[0]), (rewards, dones.astype(int))):
+        with pytest.raises(ValueError):
+            normalizer.normalize(bad_rewards, bad_dones)
+    reference = RunningReturnNorm(2, gamma=0.5, seed_count=2)
+    np.testing.assert_array_equal(normalizer.normalize(rewards, dones), reference.normalize(rewards, dones))
+
+
 def test_atomic_checkpoint_load_and_failure_paths(tmp_path: Path) -> None:
     path = tmp_path / "actor.npz"
     weights = {"weight": np.arange(6, dtype=np.float32).reshape(2, 3)}
@@ -273,6 +422,38 @@ def test_tensorboard_logger_and_packed_seed_manifest(tmp_path: Path) -> None:
     }
     assert EventAccumulator(str(first.directory)).Reload().Scalars("eval/return_mean")[0].value == 4.5
     assert next(first.directory.glob("events.out.tfevents.*")).is_file()
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_steady_throughput_excludes_warmup_and_trainer_compilation(tmp_path: Path, profile: bool) -> None:
+    record = jax.monitoring.record_event_duration_secs
+    event = "/jax/core/compile/backend_compile_duration"
+    with (
+        RunLogger(ExampleConfig(), seed=0, run_name="timing", output_dir=tmp_path) as logger,
+        TrainingTimer([logger], profile=profile, steady_interval=2) as timer,
+        ThreadPoolExecutor(max_workers=1) as worker,
+        patch.object(jax, "block_until_ready", wraps=jax.block_until_ready) as synchronize,
+    ):
+        record(event, 0.25)
+        timer.start(())
+        timer.report(1, learning=False)
+        timer.report(2, learning=True)
+        record(event, 0.5)
+        timer.report(3, learning=True)
+        worker.submit(record, event, 1.0).result()
+        timer.begin()
+        timer.lap("update", ())
+        timer.report(4, learning=True)
+        timer.report(5, learning=True)
+        timer.report(6, learning=True)
+    events = EventAccumulator(str(logger.directory)).Reload()
+    if profile:
+        assert [e.value for e in events.Scalars("perf/setup_compile_ms")] == [250]
+        assert [e.value for e in events.Scalars("perf/compile_ms")] == [0, 0, 500, 0, 0, 0]
+    else:
+        synchronize.assert_not_called()
+        assert not any(tag.endswith("_ms") for tag in events.Tags()["scalars"])
+    assert [e.step for e in events.Scalars("perf/steady_steps_per_second")] == [5]
 
 
 def test_exp_config_schema() -> None:

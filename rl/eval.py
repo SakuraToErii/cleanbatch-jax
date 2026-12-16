@@ -2,15 +2,15 @@
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from time import perf_counter
 from types import TracebackType
-from typing import Protocol
+from typing import Protocol, Self
 
 import numpy as np
 from jax import Array
 
 from rl.envs import VectorEnvBackend, make_vector_env
 from rl.jax_utils import finite_actions
-
 
 DEFAULT_EVAL_MAX_STEPS = 1000
 
@@ -24,6 +24,10 @@ class EvaluationResult:
     mean: float
     std: float
     returns: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        if not np.isfinite((self.mean, self.std, *self.returns)).all():
+            raise FloatingPointError("Nonfinite evaluation statistics")
 
 
 def resolve_eval_horizon(backend: VectorEnvBackend, max_episode_steps: int | None = None) -> int:
@@ -48,14 +52,16 @@ def evaluate_batch(
     """Evaluate each policy on the same seeds. Policies accept (seeds, lanes, obs_dim)."""
     if num_seeds < 1 or backend.num_envs % num_seeds != 0 or episodes < 1:
         raise ValueError("Evaluation requires positive episodes and equal lane counts per seed")
-    lanes_per_seed = backend.num_envs // num_seeds
+    # Share the environment pool but compile one fixed policy shape per phase.
+    lanes_per_seed = min(episodes, backend.num_envs // num_seeds)
     if lanes_per_seed < 1:
         raise ValueError("Evaluation requires at least one lane per seed")
     horizon = resolve_eval_horizon(backend, max_episode_steps)
     reset_seeds = np.random.SeedSequence(seed).generate_state(episodes).tolist()
     returns = np.empty((num_seeds, episodes), dtype=np.float64)
-    observations = np.zeros((backend.num_envs, backend.obs_dim), dtype=np.float32)
-    lane_ids = np.arange(backend.num_envs, dtype=np.intp).reshape(num_seeds, lanes_per_seed)
+    lane_count = num_seeds * lanes_per_seed
+    observations = np.zeros((lane_count, backend.obs_dim), dtype=np.float32)
+    lane_ids = np.arange(lane_count, dtype=np.intp).reshape(num_seeds, lanes_per_seed)
 
     for start in range(0, episodes, lanes_per_seed):
         wave_seeds = reset_seeds[start : start + lanes_per_seed]
@@ -64,7 +70,7 @@ def evaluate_batch(
         observations[active_ids] = backend.reset_sims(
             active_ids, [np.random.default_rng(reset_seed) for reset_seed in initial_seeds], seeds=initial_seeds
         )
-        episode_returns = np.zeros(backend.num_envs, dtype=np.float64)
+        episode_returns = np.zeros(lane_count, dtype=np.float64)
         episode_steps = 0
         while active_ids.size:
             # A fixed observation batch avoids recompiling the policy as episodes finish.
@@ -74,17 +80,27 @@ def evaluate_batch(
             next_observations, rewards, terminated, truncated, _ = backend.step_subset(
                 active_ids, actions.reshape(-1, backend.action_dim)[active_ids]
             )
-            episode_returns[active_ids] += rewards
-            observations[active_ids] = next_observations
             episode_steps += 1
+            with np.errstate(over="ignore", invalid="ignore"):
+                episode_returns[active_ids] += rewards
+            if not np.isfinite(episode_returns).all():
+                lane = int(np.flatnonzero(~np.isfinite(episode_returns))[0])
+                policy_index, offset = divmod(lane, lanes_per_seed)
+                raise FloatingPointError(
+                    f"Nonfinite evaluation return at seed={seed}, policy_index={policy_index}, "
+                    f"episode={start + offset + 1}, reset_seed={wave_seeds[offset]}, step={episode_steps}"
+                )
+            observations[active_ids] = next_observations
             if episode_steps >= horizon:
                 break
             active_ids = active_ids[~(terminated | truncated)]
         returns[:, start : start + len(wave_seeds)] = episode_returns[lane_ids[:, : len(wave_seeds)]]
-    return [
-        EvaluationResult(float(seed_returns.mean()), float(seed_returns.std()), tuple(seed_returns.tolist()))
-        for seed_returns in returns
-    ]
+    # EvaluationResult rejects overflow in the aggregate even when every episode is finite.
+    with np.errstate(over="ignore", invalid="ignore"):
+        return [
+            EvaluationResult(float(seed_returns.mean()), float(seed_returns.std()), tuple(seed_returns.tolist()))
+            for seed_returns in returns
+        ]
 
 
 class AsyncEvaluator:
@@ -129,8 +145,9 @@ class AsyncEvaluator:
         self.test_episodes = test_episodes
         self.executor = ThreadPoolExecutor(max_workers=1) if asynchronous else None
         self.pending: tuple[int, Future[list[EvaluationResult]]] | None = None
+        self.wait_seconds = 0.0
 
-    def __enter__(self) -> "AsyncEvaluator":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(
@@ -151,11 +168,13 @@ class AsyncEvaluator:
     def validate(self, step: int, policy_fn: EvaluationPolicy) -> None:
         if self.pending is not None:
             raise RuntimeError("Collect the previous validation before scheduling another")
+        started = perf_counter()
         if self.executor is None:
             future: Future[list[EvaluationResult]] = Future()
             future.set_result(self._run_batch(policy_fn, seed=self.eval_seed, episodes=self.eval_episodes))
         else:
             future = self.executor.submit(self._run_batch, policy_fn, seed=self.eval_seed, episodes=self.eval_episodes)
+        self.wait_seconds = perf_counter() - started
         self.pending = step, future
 
     def collect(self, *, wait: bool = False) -> tuple[int, list[EvaluationResult]] | None:
@@ -165,7 +184,10 @@ class AsyncEvaluator:
         if not wait and not future.done():
             return None
         self.pending = None
-        return step, future.result()
+        started = perf_counter()
+        results = future.result()
+        self.wait_seconds += perf_counter() - started
+        return step, results
 
     def finish(
         self, policy_fn: EvaluationPolicy, *, best_policy: EvaluationPolicy | None = None

@@ -19,7 +19,7 @@ from rl.eval import evaluate_batch
 from rl.jax_utils import split_seed_keys, stack_pytrees
 from rl.replay import init_replay, write_batch
 from rl.rnd import rnd_forward, rnd_targets
-from tests.conftest import CheckArtifacts
+from tests.conftest import CheckArtifacts, check_performance
 
 
 @pytest.fixture
@@ -38,8 +38,10 @@ def test_vmap_and_deployed_policies_use_native_rewards(
 ) -> None:
     mode = load_config(td3_rnd.Args, [f"configs/{preset}.toml"]).rnd_type
     config = replace(settings, env_id=asymmetric_env, rnd_type=mode, seeds="7,9", utd=1.5)
-    packed = td3_rnd.train(replace(config, vmap_seeds=True))
+    packed = td3_rnd.train(replace(config, vmap_seeds=True, profile=True))
+    check_performance(packed[0], seed_count=2, phases={"replay", "update", "rnd"})
     serial = td3_rnd.train(config)
+    check_performance(serial[0], seed_count=1, phases=set())
     device = jax.devices("cpu")[0]
     tags = {"rnd/prediction_error", "rnd/intrinsic_reward", "rnd/predictor_updates", "train/episodic_return"}
     for seed, directory, reference in zip((7, 9), packed, serial, strict=True):
@@ -63,7 +65,10 @@ def test_vmap_and_deployed_policies_use_native_rewards(
 def test_zero_coefficient_recovers_td3_and_positive_bonus_changes_critic(settings: td3_rnd.Args) -> None:
     overrides = {name: value for name, value in vars(settings).items() if not name.startswith("rnd_")}
     baseline, = td3.train(td3.Args(**overrides))
-    disabled, = td3_rnd.train(replace(settings, rnd_coef=0.0))
+    disabled, = td3_rnd.train(replace(settings, rnd_coef=0.0, profile=True))
+    check_performance(disabled, seed_count=1, phases={"replay", "update"})
+    disabled_tags = EventAccumulator(str(disabled)).Reload().Tags()["scalars"]
+    assert "perf/rnd_ms" not in disabled_tags and "perf/steady_steps_per_second" not in disabled_tags
     enabled, = td3_rnd.train(settings)
     for filename in ("best.npz", "final.npz"):
         expected = load_checkpoint(baseline / filename, jax.devices("cpu")[0]).actor

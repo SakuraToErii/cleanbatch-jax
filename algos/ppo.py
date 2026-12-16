@@ -1,11 +1,11 @@
 """Train vanilla continuous-action PPO with GAE and clipped policy updates."""
 
+import logging
 import math
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from time import perf_counter
 from typing import NamedTuple, Protocol
 
 import jax
@@ -16,7 +16,12 @@ from numpy.typing import NDArray
 
 from rl.checkpoint import load_checkpoint, validate_actor_shapes
 from rl.config import ConfigError, load_config, parse_cli, parse_seed_spec
-from rl.envs import ActionBounds, lane_reset_generators, make_vector_env, resolve_env_threads
+from rl.envs import (
+    ActionBounds,
+    lane_reset_generators,
+    make_vector_env,
+    resolve_env_threads,
+)
 from rl.eval import AsyncEvaluator, EvaluationPolicy
 from rl.jax_utils import (
     AdamMoments,
@@ -37,7 +42,9 @@ from rl.jax_utils import (
     stack_pytrees,
     unstack_seed,
 )
-from rl.logging import RunLogger, create_run_loggers
+from rl.logging import RunLogger, TrainingTimer, create_run_loggers
+
+LOG = logging.getLogger(__name__)
 
 
 @dataclass(kw_only=True)
@@ -79,6 +86,7 @@ class Args:
     device: str = "auto"
     strict_fp32: bool = True
     async_eval: bool = True
+    profile: bool = False
     env_threads: int = 0
     max_episode_steps: int | None = None
     eval_max_episode_steps: int | None = None
@@ -300,8 +308,18 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
     env_threads = resolve_env_threads(config.env_threads, async_eval=config.async_eval)
     lane_count = seed_count * config.num_envs
     rollout_steps = config.num_envs * config.num_steps
-    num_rollouts = config.total_timesteps // rollout_steps
+    num_rollouts, discarded = divmod(config.total_timesteps, rollout_steps)
     final_step = num_rollouts * rollout_steps
+    if discarded:
+        LOG.warning(
+            "PPO requested %d timesteps, using %d in %d whole rollouts and discarding %d",
+            config.total_timesteps, final_step, num_rollouts, discarded,
+        )
+    for logger in loggers:
+        logger.scalar("budget/requested_timesteps", config.total_timesteps, 0)
+        logger.scalar("budget/effective_timesteps", final_step, 0)
+        logger.scalar("budget/discarded_timesteps", discarded, 0)
+        logger.scalar("budget/num_rollouts", num_rollouts, 0)
     obs_clip = config.obs_clip if config.norm_obs else None
 
     with (
@@ -310,6 +328,7 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             config.env_id, num_envs=lane_count, backend=config.backend, num_threads=env_threads,
             max_episode_steps=config.max_episode_steps,
         )) as environment,
+        TrainingTimer(loggers, profile=config.profile) as timer,
         AsyncEvaluator(
             config.env_id, backend=config.backend, num_seeds=seed_count, eval_seed=config.eval_seed,
             eval_episodes=config.eval_episodes, test_seed=config.test_seed, test_episodes=config.test_episodes,
@@ -335,7 +354,7 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             observations: Array,
             action_key: Array,
             step_index: Array,
-        ) -> tuple[RolloutBuffer, Array, Array]:
+        ) -> tuple[RolloutBuffer, Array, Array, Array]:
             next_key, sample_key = jax.random.split(action_key)
             mean = actor_mean(params.actor, observations, strict_fp32=config.strict_fp32)
             log_std = params.actor["log_std"]
@@ -348,14 +367,14 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                 lax.dynamic_update_slice_in_dim(buffer.log_probs, log_probs[None], step_index, axis=0),
                 lax.dynamic_update_slice_in_dim(buffer.values, values[None], step_index, axis=0),
             )
-            return updated, environment_actions(raw_actions, bounds), next_key
+            return updated, environment_actions(raw_actions, bounds), next_key, step_index + 1
 
         def evaluate_actor(actor: Weights, statistics: Array, observations: Array) -> Array:
             normalized = preprocess_observations(observations, statistics, obs_clip)
             return environment_actions(actor_mean(actor, normalized, strict_fp32=config.strict_fp32), bounds)
 
         sample_and_store = jax.jit(
-            jax.vmap(sample_step, in_axes=(0, 0, 0, 0, None)),
+            jax.vmap(sample_step, in_axes=(0, 0, 0, 0, None), out_axes=(0, 0, 0, None)),
             donate_argnums=(1,),
         )
         bootstrap_values = jax.jit(
@@ -375,26 +394,26 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             assert validation is not None
             step, results = validation
             for seed_index, (logger, result) in enumerate(zip(loggers, results, strict=True)):
+                if config.profile:
+                    logger.scalar("perf/eval_wait_ms", evaluator.wait_seconds * 1000, step)
                 logger.validation(
                     step, result, unstack_seed(actor, seed_index), obs_norm_state=norm_states[seed_index]
                 )
 
-        norm_observations = [WelfordNorm(environment.obs_dim) for _ in seeds] if config.norm_obs else []
-        norm_rewards = [
-            RunningReturnNorm(config.num_envs, config.gamma, clip=config.reward_clip) for _ in seeds
-        ] if config.norm_reward else []
+        norm_observations = WelfordNorm(environment.obs_dim, seed_count=seed_count) if config.norm_obs else None
+        norm_rewards = RunningReturnNorm(
+            config.num_envs, config.gamma, seed_count=seed_count, clip=config.reward_clip
+        ) if config.norm_reward else None
         empty_statistics = np.zeros((seed_count, 2, environment.obs_dim), dtype=np.float32)
-
-        def observation_statistics() -> np.ndarray:
-            return np.stack([normalizer.statistics() for normalizer in norm_observations]) if norm_observations else empty_statistics
 
         observation_shape = (seed_count, config.num_envs, environment.obs_dim)
         lane_ids = np.arange(lane_count, dtype=np.intp)
         reset_generators = [generator for seed in seeds for generator in lane_reset_generators(seed, config.num_envs)]
         initial_observations = environment.reset_sims(lane_ids, reset_generators).reshape(observation_shape)
-        for seed_index, normalizer in enumerate(norm_observations):
-            normalizer.update_batch(initial_observations[seed_index])
-        statistics = observation_statistics()
+        statistics = empty_statistics
+        if norm_observations is not None:
+            norm_observations.update_batch(initial_observations)
+            statistics = norm_observations.statistics()
         observations = preprocess_observations(
             initial_observations.astype(np.float32), statistics.swapaxes(0, 1)[:, :, None, :], obs_clip
         )
@@ -404,33 +423,35 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
         )
         rollout_rewards = np.empty((seed_count, config.num_steps, config.num_envs), dtype=np.float32)
         rollout_dones = np.empty((seed_count, config.num_steps, config.num_envs), dtype=np.bool_)
-        step_indices = tuple(jax.device_put(np.int32(step), device) for step in range(config.num_steps))
+        first_index = jax.device_put(np.int32(0), device)
         episode_returns = np.zeros((seed_count, config.num_envs), dtype=np.float64)
         episode_lengths = np.zeros_like(episode_returns, dtype=np.int64)
         next_eval_step = config.eval_freq
         validation_actor: Weights | None = None
         validation_norm: list[ObsNormState | None] = [None] * seed_count
-        training_started_at = perf_counter()
+        timer.start((state, rollout, device_observations))
 
         for rollout_index in range(num_rollouts):
+            step_index = first_index
             for rollout_step in range(config.num_steps):
-                rollout, bounded, action_keys = sample_and_store(
-                    state.params, rollout, device_observations, action_keys, step_indices[rollout_step]
+                timer.begin()
+                rollout, bounded, action_keys, step_index = sample_and_store(
+                    state.params, rollout, device_observations, action_keys, step_index
                 )
                 host_actions = finite_actions(bounded, "PPO")
+                timer.lap("action")
                 next_obs, step_rewards, terminated, truncated, _ = environment.step_subset(
                     lane_ids, host_actions.reshape(lane_count, environment.action_dim)
                 )
+                timer.lap("env_step")
                 step_rewards = step_rewards.reshape(seed_count, config.num_envs)
                 terminated = terminated.reshape(step_rewards.shape)
                 truncated = truncated.reshape(step_rewards.shape)
                 step_dones = terminated | truncated
                 rollout_dones[:, rollout_step] = step_dones
-                rollout_rewards[:, rollout_step] = step_rewards
-                for seed_index, normalizer in enumerate(norm_rewards):
-                    rollout_rewards[seed_index, rollout_step] = normalizer.normalize(
-                        step_rewards[seed_index], step_dones[seed_index]
-                    )
+                rollout_rewards[:, rollout_step] = (
+                    norm_rewards.normalize(step_rewards, step_dones) if norm_rewards is not None else step_rewards
+                )
 
                 episode_returns += step_rewards
                 episode_lengths += 1
@@ -451,10 +472,11 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                 else:
                     observations_after_reset = raw_next_observations
 
-                for seed_index, normalizer in enumerate(norm_observations):
-                    normalizer.update_batch(raw_next_observations[seed_index])
-                    normalizer.update_batch(observations_after_reset[seed_index, step_dones[seed_index]])
-                statistics = observation_statistics()
+                if norm_observations is not None:
+                    norm_observations.update_batch(raw_next_observations)
+                    if ended.size:
+                        norm_observations.update_batch(observations_after_reset, mask=step_dones)
+                    statistics = norm_observations.statistics()
                 broadcast_statistics = statistics.swapaxes(0, 1)[:, :, None, :]
                 observations = preprocess_observations(
                     observations_after_reset.astype(np.float32), broadcast_statistics, obs_clip
@@ -472,10 +494,13 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                     step_target_rewards = rollout_rewards[:, rollout_step]
                     step_target_rewards[timeouts] += np.float32(config.gamma) * terminal_values[timeouts]
 
+                timer.lap("collection", device_observations)
+
             step = (rollout_index + 1) * rollout_steps
             learning_rate = config.learning_rate
             if config.anneal_lr:
                 learning_rate *= 1.0 - rollout_index / num_rollouts
+            timer.begin()
             state, metrics = update_ppo(
                 state,
                 rollout,
@@ -485,19 +510,19 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                 np.float32(learning_rate),
             )
             host_metrics = jax.device_get(metrics)
-            elapsed = perf_counter() - training_started_at
+            timer.lap("update", state)
+            timer.report(step, learning=True)
             for seed_index, logger in enumerate(loggers):
                 for name, values in host_metrics.items():
                     logger.scalar(f"train/{name}", values[seed_index], step)
                 logger.scalar("train/learning_rate", learning_rate, step)
-                logger.scalar("perf/steps_per_second", step / elapsed, step)
 
             if step == final_step or (config.eval_freq > 0 and step >= next_eval_step):
                 if validation_actor is not None:
                     collect_validation(validation_actor, validation_norm)
                 validation_actor = jax.tree.map(jnp.copy, state.params.actor)
-                if config.norm_obs:
-                    validation_norm = [normalizer.state_dict() for normalizer in norm_observations]
+                if norm_observations is not None:
+                    validation_norm = [norm_observations.state_dict(index) for index in range(seed_count)]
                 evaluator.validate(step, evaluation_policy(validation_actor, statistics))
                 if config.eval_freq:
                     next_eval_step = (step // config.eval_freq + 1) * config.eval_freq

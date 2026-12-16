@@ -2,6 +2,7 @@
 
 import math
 import os
+from itertools import pairwise
 from typing import NamedTuple, Protocol
 
 import jax
@@ -76,7 +77,7 @@ def init_mlp_params(
 ) -> Weights:
     weights: Weights = {}
     layer_keys = jax.random.split(random_key, len(widths) - 1)
-    for index, (input_width, output_width) in enumerate(zip(widths, widths[1:]), start=1):
+    for index, (input_width, output_width) in enumerate(pairwise(widths), start=1):
         initialize = final_initializer if index == len(widths) - 1 and final_initializer else initializer
         weight, bias = initialize(layer_keys[index - 1], input_width, output_width)
         weights[f"l{index}.weight"] = weight
@@ -174,50 +175,71 @@ def resolve_jax_device(device_spec: str, *, strict_fp32: bool = True) -> Device:
 class WelfordNorm:
     """Merge FP64 observation batches and cache FP32 inference statistics."""
 
-    def __init__(self, observation_dimension: int, *, eps: float = 1e-8) -> None:
-        if observation_dimension < 1 or not math.isfinite(eps) or eps <= 0:
-            raise ValueError("Observation dimension and normalization epsilon must be positive")
-        self.count = 0.0
-        self.mean = np.zeros(observation_dimension, dtype=np.float64)
+    def __init__(self, observation_dimension: int, *, seed_count: int | None = None, eps: float = 1e-8) -> None:
+        if observation_dimension < 1 or (seed_count is not None and seed_count < 1) or not math.isfinite(eps) or eps <= 0:
+            raise ValueError("Observation dimension, seed count and normalization epsilon must be positive")
+        prefix = () if seed_count is None else (seed_count,)
+        self.count = np.zeros(prefix, dtype=np.float64)
+        self.mean = np.zeros((*prefix, observation_dimension), dtype=np.float64)
         self.m2 = np.zeros_like(self.mean)
         self.eps = eps
-        self.cached_statistics = np.stack(
-            (np.zeros(observation_dimension, dtype=np.float32), np.ones(observation_dimension, dtype=np.float32))
-        )
+        self.cached_statistics = np.empty((*prefix, 2, observation_dimension), dtype=np.float32)
+        self.cached_statistics[..., 0, :] = 0
+        self.cached_statistics[..., 1, :] = 1
 
     def update(self, observation: np.ndarray) -> None:
         if observation.shape != self.mean.shape:
             raise ValueError(f"Expected observation shape {self.mean.shape}, got {observation.shape}")
-        self.update_batch(observation[None, :])
+        self.update_batch(observation[..., None, :])
 
-    def update_batch(self, observations: np.ndarray) -> None:
+    def update_batch(self, observations: np.ndarray, *, mask: NDArray[np.bool_] | None = None) -> None:
+        """Merge (..., lanes, features) over lanes only. Resets can differ across seeds."""
         batch = np.asarray(observations, dtype=np.float64)
-        if batch.ndim != 2 or batch.shape[1:] != self.mean.shape:
-            raise ValueError(f"Expected observation batch shape (N, {self.mean.size}), got {batch.shape}")
-        batch_count = len(batch)
-        if batch_count == 0:
+        if (
+            batch.ndim != self.mean.ndim + 1
+            or batch.shape[:-2] != self.count.shape
+            or batch.shape[-1] != self.mean.shape[-1]
+        ):
+            raise ValueError(f"Unexpected observation batch shape {batch.shape} for mean {self.mean.shape}")
+        if batch.shape[-2] == 0:
             return
-        batch_mean = batch.mean(axis=0)
-        total_count = self.count + batch_count
+        if mask is None:
+            batch_count = batch.shape[-2]
+            batch_mean = batch.mean(axis=-2)
+            batch_m2 = np.square(batch - batch_mean[..., None, :]).sum(axis=-2)
+        else:
+            if mask.shape != batch.shape[:-1] or mask.dtype != np.bool_:
+                raise ValueError("Expected one boolean observation mask per lane")
+            batch_count = mask.sum(axis=-1, keepdims=True)
+            selected = mask[..., None]
+            batch_mean = batch.sum(axis=-2, where=selected) / np.maximum(batch_count, 1)
+            batch_m2 = np.square(batch - batch_mean[..., None, :]).sum(axis=-2, where=selected)
+        previous = self.count[..., None]
+        total = previous + batch_count
         delta = batch_mean - self.mean
-        self.mean += delta * (batch_count / total_count)
-        self.m2 += np.square(batch - batch_mean).sum(axis=0) + np.square(delta) * (self.count * batch_count / total_count)
-        self.count = total_count
-        variance = self.m2 / (total_count - 1.0) if total_count > 1 else np.ones_like(self.m2)
-        self.cached_statistics[0] = self.mean
-        self.cached_statistics[1] = 1.0 / np.sqrt(variance + self.eps)
+        denominator = np.maximum(total, 1)
+        self.mean += delta * (batch_count / denominator)
+        self.m2 += batch_m2 + np.square(delta) * (previous * batch_count / denominator)
+        self.count[...] = total[..., 0]
+        variance = np.divide(self.m2, total - 1, where=total > 1, out=np.ones_like(self.m2))
+        updated = batch_count > 0
+        np.copyto(self.cached_statistics[..., 0, :], self.mean, where=updated)
+        np.copyto(self.cached_statistics[..., 1, :], 1.0 / np.sqrt(variance + self.eps), where=updated)
 
     def statistics(self) -> NDArray[np.float32]:
         return self.cached_statistics.copy()
 
-    def state_dict(self) -> ObsNormState:
-        return {
-            "count": np.asarray(self.count, dtype=np.float64),
-            "mean": self.mean.copy(),
-            "m2": self.m2.copy(),
-            "mean_f32": self.cached_statistics[0].copy(),
-            "inv_std_f32": self.cached_statistics[1].copy(),
+    def state_dict(self, seed_index: int | None = None) -> ObsNormState:
+        fields = {
+            "count": self.count,
+            "mean": self.mean,
+            "m2": self.m2,
+            "mean_f32": self.cached_statistics[..., 0, :],
+            "inv_std_f32": self.cached_statistics[..., 1, :],
         }
+        if seed_index is None:
+            return {name: field.copy() for name, field in fields.items()}
+        return {name: np.array(field[seed_index], copy=True) for name, field in fields.items()}
 
     def load_state_dict(self, state: ObsNormState) -> None:
         expected_state = self.state_dict()
@@ -229,12 +251,12 @@ class WelfordNorm:
             if values.shape != expected.shape or not np.isfinite(values).all():
                 raise ValueError(f"obs_norm.{name} must be finite with shape {expected.shape}")
             validated[name] = values
-        if float(validated["count"]) < 0 or np.any(validated["m2"] < 0) or np.any(validated["inv_std_f32"] <= 0):
+        if np.any(validated["count"] < 0) or np.any(validated["m2"] < 0) or np.any(validated["inv_std_f32"] <= 0):
             raise ValueError("Invalid observation count, second moment or inverse standard deviation")
-        self.count = float(validated["count"])
+        self.count[...] = validated["count"]
         self.mean[:] = validated["mean"]
         self.m2[:] = validated["m2"]
-        self.cached_statistics[:] = np.stack((validated["mean_f32"], validated["inv_std_f32"]))
+        self.cached_statistics[:] = np.stack((validated["mean_f32"], validated["inv_std_f32"]), axis=-2)
 
 
 def preprocess_observations[Tensor: (Array, np.ndarray)](
@@ -248,24 +270,33 @@ def preprocess_observations[Tensor: (Array, np.ndarray)](
 class RunningReturnNorm:
     """Normalize rewards by the running population deviation of discounted returns."""
 
-    def __init__(self, num_envs: int, gamma: float, *, clip: float = 10.0, eps: float = 1e-8) -> None:
+    def __init__(
+        self, num_envs: int, gamma: float, *, seed_count: int | None = None, clip: float = 10.0, eps: float = 1e-8
+    ) -> None:
+        if num_envs < 1 or (seed_count is not None and seed_count < 1):
+            raise ValueError("Environment and seed counts must be positive")
         self.gamma = gamma
         self.clip = clip
         self.eps = eps
-        self.returns = np.zeros(num_envs, dtype=np.float64)
+        prefix = () if seed_count is None else (seed_count,)
+        self.returns = np.zeros((*prefix, num_envs), dtype=np.float64)
+        # All seeds advance the same number of lanes, even on an episode boundary.
         self.count = 1e-4
-        self.mean = 0.0
-        self.m2 = self.count
+        self.mean = np.zeros((*prefix, 1), dtype=np.float64)
+        self.m2 = np.full_like(self.mean, self.count)
 
     def normalize(self, rewards: np.ndarray, dones: NDArray[np.bool_]) -> NDArray[np.float32]:
+        if rewards.shape != self.returns.shape or dones.shape != self.returns.shape or dones.dtype != np.bool_:
+            raise ValueError(f"Expected rewards and boolean dones with shape {self.returns.shape}")
         self.returns *= self.gamma
         self.returns += rewards
-        batch_count = self.returns.size
-        batch_mean = float(self.returns.mean())
+        batch_count = self.returns.shape[-1]
+        batch_mean = self.returns.mean(axis=-1, keepdims=True)
         total_count = self.count + batch_count
         delta = batch_mean - self.mean
         self.mean += delta * (batch_count / total_count)
-        self.m2 += float(np.square(self.returns - batch_mean).sum()) + delta**2 * self.count * batch_count / total_count
+        batch_m2 = np.square(self.returns - batch_mean).sum(axis=-1, keepdims=True)
+        self.m2 += batch_m2 + delta**2 * self.count * batch_count / total_count
         self.count = total_count
         self.returns[dones] = 0.0
-        return np.clip(rewards / math.sqrt(self.m2 / self.count + self.eps), -self.clip, self.clip).astype(np.float32)
+        return np.clip(rewards / np.sqrt(self.m2 / self.count + self.eps), -self.clip, self.clip).astype(np.float32)

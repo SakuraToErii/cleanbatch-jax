@@ -10,10 +10,13 @@ from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
+from threading import get_ident
 from types import TracebackType
+from typing import Literal, Self
 
+import jax
 import numpy as np
-from jax import Array
+from jax import Array, monitoring
 from tensorboard.compat.proto.event_pb2 import Event
 from tensorboard.compat.proto.summary_pb2 import Summary, SummaryMetadata
 from tensorboard.compat.proto.tensor_pb2 import TensorProto
@@ -84,7 +87,7 @@ class RunLogger:
         self.final_validation: tuple[int, EvaluationResult] | None = None
         self.best_validation: tuple[int, EvaluationResult] | None = None
 
-    def __enter__(self) -> "RunLogger":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(
@@ -135,6 +138,84 @@ class RunLogger:
 
     def close(self) -> None:
         self.events.close()
+
+
+type TrainingPhase = Literal["action", "env_step", "collection", "replay", "rnd", "update"]
+
+
+class TrainingTimer:
+    """Group throughput and optional mean phase latency per reporting window."""
+
+    def __init__(self, loggers: list[RunLogger], *, profile: bool, steady_interval: int = 1) -> None:
+        self.loggers = loggers
+        self.profile = profile
+        self.elapsed: dict[TrainingPhase, float] = {}
+        self.calls: dict[TrainingPhase, int] = {}
+        self.compile_seconds = 0.0
+        self.steady_interval = steady_interval
+        self.steady_start: tuple[int, float] | None = None
+
+    def __enter__(self) -> Self:
+        self.owner = get_ident()
+        monitoring.register_event_duration_secs_listener(self._on_duration)
+        return self
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        monitoring.unregister_event_duration_listener(self._on_duration)
+
+    def _on_duration(self, event: str, duration_secs: float, **kwargs: str | int) -> None:
+        # JAX listeners are process-wide. Exclude evaluation workers and other trainers.
+        if event == "/jax/core/compile/backend_compile_duration" and get_ident() == self.owner:
+            self.compile_seconds += duration_secs
+
+    def start[Tree](self, initial_state: Tree) -> None:
+        if self.profile:
+            jax.block_until_ready(initial_state)
+            for logger in self.loggers:
+                logger.scalar("perf/setup_compile_ms", self.compile_seconds * 1000, 0)
+        self.compile_seconds = 0.0
+        self.started = time.perf_counter()
+
+    def begin(self) -> None:
+        if self.profile:
+            self.phase_start = time.perf_counter()
+
+    def lap[Tree](self, phase: TrainingPhase, ready: Tree | None = None) -> None:
+        if not self.profile:
+            return
+        if ready is not None:
+            jax.block_until_ready(ready)
+        now = time.perf_counter()
+        self.elapsed[phase] = self.elapsed.get(phase, 0.0) + (now - self.phase_start)
+        self.calls[phase] = self.calls.get(phase, 0) + 1
+        self.phase_start = now
+
+    def report(self, step: int, *, learning: bool) -> None:
+        now = time.perf_counter()
+        rate = step / (now - self.started)
+        metrics = {"steps_per_second": rate, "aggregate_steps_per_second": rate * len(self.loggers)}
+        # Validation can split one steady window into several shorter reports.
+        if not learning:
+            self.steady_start = None
+        elif self.steady_start is None or self.compile_seconds:
+            self.steady_start = step, now
+        else:
+            start_step, start_time = self.steady_start
+            if step - start_step >= self.steady_interval:
+                metrics["steady_steps_per_second"] = (step - start_step) / (now - start_time)
+                self.steady_start = step, now
+        if self.profile:
+            metrics["compile_ms"] = self.compile_seconds * 1000
+            for phase, elapsed in self.elapsed.items():
+                metrics[f"{phase}_ms"] = 1000 * elapsed / self.calls[phase]
+            self.elapsed.clear()
+            self.calls.clear()
+        for logger in self.loggers:
+            for name, value in metrics.items():
+                logger.scalar(f"perf/{name}", value, step)
+        self.compile_seconds = 0.0
 
 
 def create_run_loggers[Config](

@@ -70,6 +70,26 @@ class CheckArtifacts(Protocol):
     ) -> tuple[list[float], list[float]]: ...
 
 
+def check_performance(directory: Path, *, seed_count: int, phases: set[str]) -> None:
+    events = EventAccumulator(str(directory)).Reload()
+    per_seed = events.Scalars("perf/steps_per_second")
+    aggregate = events.Scalars("perf/aggregate_steps_per_second")
+    assert per_seed
+    for one, all_seeds in zip(per_seed, aggregate, strict=True):
+        assert one.step == all_seeds.step
+        assert one.value > 0 and all_seeds.value == pytest.approx(seed_count * one.value)
+    if phases:
+        for phase in phases | {"env_step", "action", "eval_wait", "compile", "setup_compile"}:
+            values = events.Scalars(f"perf/{phase}_ms")
+            assert values and all(np.isfinite(event.value) and event.value >= 0 for event in values)
+        assert [e.step for e in events.Scalars("perf/eval_wait_ms")] == [
+            e.step for e in events.Scalars("eval/return_mean")
+        ]
+        assert [e.step for e in events.Scalars("perf/setup_compile_ms")] == [0]
+    else:
+        assert not any(tag.startswith("perf/") and tag.endswith("_ms") for tag in events.Tags()["scalars"])
+
+
 @pytest.fixture
 def check_artifacts() -> CheckArtifacts:
     def check(

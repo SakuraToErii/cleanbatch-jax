@@ -14,7 +14,6 @@ from jax import Array, Device
 from rl.config import ConfigValue
 from rl.jax_utils import ObsNormState, Weights
 
-
 type ActorShapes = Mapping[str, Array | np.ndarray | jax.ShapeDtypeStruct | tuple[int, ...]]
 
 

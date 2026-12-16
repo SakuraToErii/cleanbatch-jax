@@ -7,7 +7,6 @@ and pair with `tests/test_<name>.py`. See `algos/td3.py` and `algos/ppo.py` for 
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
-from time import perf_counter
 from typing import NamedTuple
 
 import jax
@@ -18,7 +17,12 @@ from numpy.typing import NDArray
 
 from rl.checkpoint import load_checkpoint, validate_actor_shapes
 from rl.config import ConfigError, load_config, parse_cli, parse_seed_spec
-from rl.envs import ActionBounds, lane_reset_generators, make_vector_env, resolve_env_threads
+from rl.envs import (
+    ActionBounds,
+    lane_reset_generators,
+    make_vector_env,
+    resolve_env_threads,
+)
 from rl.eval import AsyncEvaluator, EvaluationPolicy
 from rl.jax_utils import (
     AdamMoments,
@@ -33,7 +37,7 @@ from rl.jax_utils import (
     stack_pytrees,
     unstack_seed,
 )
-from rl.logging import RunLogger, create_run_loggers
+from rl.logging import RunLogger, TrainingTimer, create_run_loggers
 
 
 @dataclass(kw_only=True)
@@ -58,6 +62,7 @@ class Args:
     device: str = "auto"
     strict_fp32: bool = True
     async_eval: bool = True
+    profile: bool = False
     env_threads: int = 0
     max_episode_steps: int | None = None
     eval_max_episode_steps: int | None = None
@@ -114,6 +119,7 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                 max_episode_steps=config.max_episode_steps,
             )
         ) as environment,
+        TrainingTimer(loggers, profile=config.profile) as timer,
         AsyncEvaluator(
             config.env_id,
             backend=config.backend,
@@ -160,6 +166,8 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             assert validation is not None
             step, results = validation
             for seed_index, (logger, result) in enumerate(zip(loggers, results, strict=True)):
+                if config.profile:
+                    logger.scalar("perf/eval_wait_ms", evaluator.wait_seconds * 1000, step)
                 logger.validation(step, result, unstack_seed(actor, seed_index))
 
         lane_ids = np.arange(lane_count, dtype=np.intp).reshape(seed_count, config.num_envs)
@@ -173,7 +181,7 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
         episode_lengths = np.zeros(lane_ids.shape, dtype=np.int64)
         next_eval_step = config.eval_freq
         validation_actor: Weights | None = None
-        training_started_at = perf_counter()
+        timer.start((state, device_observations))
 
         for previous_step in range(0, config.total_timesteps, config.num_envs):
             active_count = min(config.num_envs, config.total_timesteps - previous_step)
@@ -181,14 +189,15 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             active_ids = lane_ids[:, :active_count].ravel()
 
             # Replace with algorithm exploration and device-resident buffer/rollout updates.
+            timer.begin()
             actions = evaluate_actions(state.actor, device_observations)
-            if active_count < config.num_envs:
-                actions = actions[:, :active_count]
-            host_actions = finite_actions(actions, config.exp_name)
+            host_actions = finite_actions(actions, config.exp_name)[:, :active_count]
+            timer.lap("action")
 
             next_obs, rewards, terminated, truncated, _ = environment.step_subset(
                 active_ids, host_actions.reshape(-1, environment.action_dim)
             )
+            timer.lap("env_step")
             next_observations = next_obs.astype(np.float32).reshape(seed_count, active_count, environment.obs_dim)
             device_next_obs = jax.device_put(next_observations, device)
 
@@ -211,14 +220,15 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                     device_observations = jax.device_put(observations, device)
             elif active_count == config.num_envs and step < config.total_timesteps:
                 device_observations = device_next_obs
+            timer.lap("collection", device_observations)
 
             # Insert algorithm JIT update here (`donate_argnums=(0,)`).
             _ = action_keys
 
             validation_due = step == config.total_timesteps or (config.eval_freq > 0 and step >= next_eval_step)
             if validation_due:
-                for logger in loggers:
-                    logger.scalar("perf/steps_per_second", step / (perf_counter() - training_started_at), step)
+                # Enable steady throughput once the learner has completed its first update.
+                timer.report(step, learning=False)
                 if validation_actor is not None:
                     collect_validation(validation_actor)
                 validation_actor = jax.tree.map(jnp.copy, state.actor)

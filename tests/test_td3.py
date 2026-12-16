@@ -8,6 +8,7 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from algos import td3
 from rl.checkpoint import load_checkpoint
@@ -15,7 +16,7 @@ from rl.config import load_config
 from rl.envs import ActionBounds, make_vector_env
 from rl.eval import evaluate_batch
 from rl.replay import ReplayState
-from tests.conftest import CheckArtifacts
+from tests.conftest import CheckArtifacts, check_performance
 
 TD3_TAGS = {
     "eval/return_mean", "eval/return_std", "train/episodic_return", "train/episodic_length",
@@ -51,8 +52,11 @@ def test_td3_train_and_reload(
 
 def test_td3_vmap_matches_single_seed(td3_config: td3.Args, tmp_path: Path) -> None:
     config = replace(td3_config, async_eval=False, eval_freq=0, output_dir=str(tmp_path))
-    packed = td3.train(replace(config, seeds="7,9", vmap_seeds=True))
+    packed = td3.train(replace(config, seeds="7,9", vmap_seeds=True, profile=True))
     serial = td3.train(replace(config, seeds="7,9"))
+    check_performance(packed[0], seed_count=2, phases={"replay", "update"})
+    check_performance(serial[0], seed_count=1, phases=set())
+    assert "perf/steady_steps_per_second" not in EventAccumulator(str(packed[0])).Reload().Tags()["scalars"]
     assert packed[0].parent != serial[0].parent
     device = jax.devices("cpu")[0]
     for group in (packed, serial):
