@@ -139,6 +139,57 @@ def test_extension_warning_only_checks_vendored_sources(tmp_path: Path, monkeypa
         runpy.run_path(entry)
 
 
+def test_set_const_recomputes_subtree_mass_without_resetting_simulations() -> None:
+    with closing(cleanbatch.make("Humanoid-v4", num_envs=3, num_threads=2, seed=7)) as env:
+        torso = env.model.body("torso").id
+        mass = env.expand_field("body_mass")[:, torso]
+        subtree = env.expand_field("body_subtreemass")[:, torso]
+        initial = subtree.copy()
+        qpos, qvel = env.qpos.copy(), env.qvel.copy()
+
+        mass += 1.0
+        env.set_const()
+        np.testing.assert_allclose(subtree, initial + 1.0)
+
+        mass += 1.0
+        env.set_const(np.arange(env.num_envs, dtype=np.int32)[::2])
+        np.testing.assert_allclose(subtree, initial + [2.0, 1.0, 2.0])
+
+        mass[0] += 1.0
+        env.set_const(np.array([False, True, False]))
+        np.testing.assert_allclose(subtree, initial + 2.0)
+        np.testing.assert_array_equal(env.qpos, qpos)
+        np.testing.assert_array_equal(env.qvel, qvel)
+
+
+@pytest.mark.parametrize("backend", ["cleanbatch", "gym"])
+def test_reset_sims_advances_training_rngs_and_replays_evaluation_seeds(backend: str) -> None:
+    with closing(make_vector_env("HalfCheetah-v4", backend=backend, num_envs=3, num_threads=1)) as env:
+        ids = np.array([0, 2], dtype=np.intp)
+        seeds = [11, 23]
+        rngs = [np.random.default_rng(seed) for seed in seeds]
+        first = env.reset_sims(ids, rngs)
+        np.testing.assert_array_equal(env.reset_sims(ids, seeds=seeds), first)
+        second = env.reset_sims(ids, rngs)
+        assert np.all(np.any(second != first, axis=1))
+        np.testing.assert_array_equal(env.reset_sims(ids, seeds=seeds), first)
+
+
+@pytest.mark.parametrize("backend", ["cleanbatch", "gym"])
+def test_reset_sims_rejects_missing_ambiguous_or_misaligned_sources(backend: str) -> None:
+    with closing(make_vector_env("HalfCheetah-v4", backend=backend, num_envs=2, num_threads=1)) as env:
+        ids = np.arange(2, dtype=np.intp)
+        rngs = envs.lane_reset_generators(7, 2)
+        with pytest.raises(ValueError):
+            env.reset_sims(ids)
+        with pytest.raises(ValueError):
+            env.reset_sims(ids, rngs, seeds=[11, 23])
+        with pytest.raises(ValueError):
+            env.reset_sims(ids, rngs[:1])
+        with pytest.raises(ValueError):
+            env.reset_sims(ids, seeds=[11])
+
+
 @pytest.mark.parametrize("env_id", ["HalfCheetah-v4", "Hopper-v4", "Humanoid-v4"])
 def test_cleanbatch_matches_gymnasium(env_id: str) -> None:
     with (
@@ -146,11 +197,10 @@ def test_cleanbatch_matches_gymnasium(env_id: str) -> None:
         closing(make_vector_env(env_id, num_envs=3, backend="gym", max_episode_steps=7)) as gym,
     ):
         ids = np.arange(3, dtype=np.intp)
-        generators = envs.lane_reset_generators(543, len(ids))
         reset_seeds = [10, 17, 33]
         np.testing.assert_allclose(
-            batch.reset_sims(ids, generators, seeds=reset_seeds),
-            gym.reset_sims(ids, generators, seeds=reset_seeds), rtol=0, atol=1e-11,
+            batch.reset_sims(ids, seeds=reset_seeds),
+            gym.reset_sims(ids, seeds=reset_seeds), rtol=0, atol=1e-11,
         )
         generator = np.random.default_rng(101)
         for step in range(17):
@@ -166,8 +216,8 @@ def test_cleanbatch_matches_gymnasium(env_id: str) -> None:
             if done_ids.size:
                 reset_seeds = generator.integers(1000, size=len(done_ids)).tolist()
                 np.testing.assert_allclose(
-                    batch.reset_sims(done_ids, [generators[index] for index in done_ids], seeds=reset_seeds),
-                    gym.reset_sims(done_ids, [generators[index] for index in done_ids], seeds=reset_seeds),
+                    batch.reset_sims(done_ids, seeds=reset_seeds),
+                    gym.reset_sims(done_ids, seeds=reset_seeds),
                     rtol=0, atol=1e-11,
                 )
 

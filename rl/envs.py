@@ -29,12 +29,28 @@ class VectorEnvBackend(Protocol):
     max_episode_steps: int | None
 
     def reset_sims(
-        self, ids: NDArray[np.intp], rngs: list[np.random.Generator], *, seeds: Sequence[int] | None = None
-    ) -> np.ndarray: ...
+        self,
+        ids: NDArray[np.intp],
+        rngs: list[np.random.Generator] | None = None,
+        *,
+        seeds: Sequence[int] | None = None,
+    ) -> np.ndarray:
+        """Pass one persistent training RNG or one fixed evaluation seed per selected lane."""
+        ...
 
     def step_subset(self, ids: NDArray[np.intp], actions: np.ndarray) -> StepBatch: ...
 
     def close(self) -> None: ...
+
+
+def _validate_reset_sources(
+    ids: NDArray[np.intp], rngs: list[np.random.Generator] | None, seeds: Sequence[int] | None
+) -> None:
+    sources = rngs if rngs is not None else seeds
+    if sources is None or (rngs is not None and seeds is not None):
+        raise ValueError("Pass exactly one of rngs or seeds")
+    if len(sources) != len(ids):
+        raise ValueError("Reset requires one RNG or seed per selected lane")
 
 
 class CleanBatchBackend:
@@ -60,10 +76,17 @@ class CleanBatchBackend:
         self.max_episode_steps = self.environment.max_episode_steps
 
     def reset_sims(
-        self, ids: NDArray[np.intp], rngs: list[np.random.Generator], *, seeds: Sequence[int] | None = None
+        self,
+        ids: NDArray[np.intp],
+        rngs: list[np.random.Generator] | None = None,
+        *,
+        seeds: Sequence[int] | None = None,
     ) -> np.ndarray:
-        generators = rngs if seeds is None else [np.random.default_rng(seed) for seed in seeds]
-        return self.environment.reset_sims(ids, generators)
+        _validate_reset_sources(ids, rngs, seeds)
+        if rngs is None:
+            assert seeds is not None
+            rngs = [np.random.default_rng(seed) for seed in seeds]
+        return self.environment.reset_sims(ids, rngs)
 
     def step_subset(self, ids: NDArray[np.intp], actions: np.ndarray) -> StepBatch:
         return self.environment.step_subset(ids, actions.astype(self.single_action_space.dtype, copy=False))
@@ -108,15 +131,19 @@ class GymnasiumBackend:
             raise
 
     def reset_sims(
-        self, ids: NDArray[np.intp], rngs: list[np.random.Generator], *, seeds: Sequence[int] | None = None
+        self,
+        ids: NDArray[np.intp],
+        rngs: list[np.random.Generator] | None = None,
+        *,
+        seeds: Sequence[int] | None = None,
     ) -> np.ndarray:
-        if len(ids) != len(rngs) or (seeds is not None and len(ids) != len(seeds)):
-            raise ValueError("Reset requires one RNG and, when supplied, one seed per lane")
+        _validate_reset_sources(ids, rngs, seeds)
         observations = np.empty((len(ids), self.obs_dim), dtype=self.dtype)
-        for position, (lane_id, generator) in enumerate(zip(ids, rngs, strict=True)):
+        for position, lane_id in enumerate(ids):
             environment = self.environments[lane_id]
             if seeds is None:
-                environment.unwrapped.np_random = generator
+                assert rngs is not None
+                environment.unwrapped.np_random = rngs[position]
                 observation, _ = environment.reset()
             else:
                 observation, _ = environment.reset(seed=int(seeds[position]))

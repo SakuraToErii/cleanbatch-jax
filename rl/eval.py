@@ -66,10 +66,7 @@ def evaluate_batch(
     for start in range(0, episodes, lanes_per_seed):
         wave_seeds = reset_seeds[start : start + lanes_per_seed]
         active_ids = lane_ids[:, : len(wave_seeds)].reshape(-1)
-        initial_seeds = wave_seeds * num_seeds
-        observations[active_ids] = backend.reset_sims(
-            active_ids, [np.random.default_rng(reset_seed) for reset_seed in initial_seeds], seeds=initial_seeds
-        )
+        observations[active_ids] = backend.reset_sims(active_ids, seeds=wave_seeds * num_seeds)
         episode_returns = np.zeros(lane_count, dtype=np.float64)
         episode_steps = 0
         while active_ids.size:

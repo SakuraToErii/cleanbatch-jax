@@ -70,6 +70,24 @@ uv run python algos/td3.py --config configs/td3_fast.toml \
 
 For matched experiments, keep the seed grouping and execution mode fixed. Changing the batch shape can change floating-point results and subsequent trajectories.
 
+## Change MuJoCo parameters per environment
+
+`expand_field()` returns a writable array with one row per simulation. This example doubles the torso mass in the second Humanoid and calls `set_const()` to update derived quantities such as subtree mass. The simulation keeps its current positions and velocities.
+
+```python
+from contextlib import closing
+
+import cleanbatch
+
+with closing(cleanbatch.make("Humanoid-v4", num_envs=2)) as env:
+    torso = env.model.body("torso").id
+    env.expand_field("body_mass")[1, torso] *= 2
+    env.set_const()
+    print(env.expand_field("body_subtreemass")[:, torso])
+```
+
+`env.set_const()` updates the whole batch. For a subset, pass sorted, unique indices as a NumPy `int32` or `int64` array, or a boolean mask of length `num_envs`. When mjbatch first allocates a derived field per simulation, it can recompute the whole batch. Before calling `set_const(ids)`, edit only the rows you want to change.
+
 ## Inspect a run
 
 Training prints one output directory per seed under `runs/`. Use `--output-dir` to change the root. The three-seed example creates a group with `s0/`, `s1/`, `s2/`, and an `exp_seeds.json` manifest.
@@ -120,7 +138,11 @@ Use `perf/steady_steps_per_second` for per-seed throughput after warmup and `per
 
 ## Development
 
-Start a new algorithm from [the template](templates/algo_template.py). The [shared library](rl/) handles configuration, environments, replay, evaluation, logging, and checkpoints. Run the CPU tests from the repository root.
+Start a new algorithm from [the template](templates/algo_template.py). The [shared library](rl/) handles configuration, environments, replay, evaluation, logging, and checkpoints.
+
+Custom [environment backends](rl/envs.py) must support both reset calls. Training calls `reset_sims(ids, rngs)` with persistent generators. Evaluation calls `reset_sims(ids, seeds=seeds)` with fixed episode seeds. Each call supplies exactly one source per selected environment, in `ids` order.
+
+Run the CPU tests from the repository root.
 
 ```sh
 uv run pytest -q

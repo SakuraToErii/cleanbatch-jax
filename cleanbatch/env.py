@@ -20,6 +20,7 @@ Training uses ``step_subset`` and ``reset_sims`` to control resets explicitly.
 from __future__ import annotations
 
 import numpy as np
+from gymnasium.error import ClosedEnvironmentError
 from gymnasium.spaces import Box
 from gymnasium.utils import seeding
 from gymnasium.vector import AutoresetMode, VectorEnv
@@ -194,11 +195,23 @@ class BatchEnv(VectorEnv):
 
         Fields declared in ``Task.expand`` are available at the first reset. Other
         fields are allocated on first access. Writes persist across resets.
-        Recomputing derived model constants requires mjbatch's ``set_const``.
+        Call ``set_const()`` after changes that affect derived model constants.
         """
         if name not in self.m:
             self.m[name] = self._batch.expand(name, dtype)
         return self.m[name]
+
+    def set_const(self, ids: np.ndarray | None = None) -> None:
+        """Recompute MuJoCo model constants after editing expanded fields.
+
+        Omit ``ids`` for all simulations, or pass sorted unique int32/int64 indices
+        or a boolean mask of length ``num_envs``. When a derived field first needs
+        per-simulation storage, mjbatch recomputes it across the whole batch.
+        Simulation state is preserved.
+        """
+        if self._batch is None:
+            raise ClosedEnvironmentError("Cannot recompute constants on a closed environment")
+        self._batch.set_const(None if ids is None else np.ascontiguousarray(ids))
 
     def reset_sims(
         self,

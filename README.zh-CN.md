@@ -74,6 +74,24 @@ TD3 的 `--buffer-size` 指定**每个种子**的经验回放容量。显存或�
 
 做对照实验时，建议固定种子分组和执行方式。改变批量形状可能引入浮点差异，进而影响后续的采样轨迹。
 
+## 逐环境修改 MuJoCo 参数
+
+`expand_field()` 返回可写数组，每行对应一个环境。下面的例子将第二个 Humanoid 的躯干质量翻倍，再调用 `set_const()` 重算子树总质量等派生常量。各环境的当前位置和速度保持不变。
+
+```python
+from contextlib import closing
+
+import cleanbatch
+
+with closing(cleanbatch.make("Humanoid-v4", num_envs=2)) as env:
+    torso = env.model.body("torso").id
+    env.expand_field("body_mass")[1, torso] *= 2
+    env.set_const()
+    print(env.expand_field("body_subtreemass")[:, torso])
+```
+
+`env.set_const()` 默认更新全部环境。要指定部分环境，可以传入升序且无重复的 NumPy `int32` 或 `int64` 索引数组，也可以传入长度为 `num_envs` 的布尔掩码。mjbatch 首次为各环境单独分配某个派生字段时，可能会重算整批环境。因此，调用 `set_const(ids)` 前只修改本次要更新的行。
+
 ## 查看训练结果
 
 训练结束后，脚本会打印每个种子的输出目录。默认根目录为 `runs/`，可用 `--output-dir` 修改。上面的 Reacher 示例会在同一个目录下创建三个子目录 `s0/`、`s1/`、`s2/` 和种子清单 `exp_seeds.json`。
@@ -126,7 +144,11 @@ uv run tensorboard --logdir runs
 
 ## 开发与测试
 
-新增算法时可以从[算法模板](templates/algo_template.py)开始。[公共库](rl/) 提供配置解析、环境适配、经验回放、评估、日志和检查点读写功能。在仓库根目录运行 CPU 测试。
+新增算法时可以从[算法模板](templates/algo_template.py)开始。[公共库](rl/) 提供配置解析、环境适配、经验回放、评估、日志和检查点读写功能。
+
+自定义[环境后端](rl/envs.py)需要支持两种重置方式。训练调用 `reset_sims(ids, rngs)`，复用各环境的随机数生成器。评估调用 `reset_sims(ids, seeds=seeds)`，使用固定的回合种子。每次调用只传其中一种，按 `ids` 顺序为每个选中的环境提供一个生成器或种子。
+
+在仓库根目录运行 CPU 测试。
 
 ```sh
 uv run pytest -q
