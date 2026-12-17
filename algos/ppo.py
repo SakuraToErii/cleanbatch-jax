@@ -200,7 +200,6 @@ def compute_gae(
 
 def make_update_function(config: Args) -> UpdateFunction:
     batch_size = config.num_steps * config.num_envs
-    minibatch_size = batch_size // config.num_minibatches
 
     def run_update(
         state: PPOState,
@@ -225,7 +224,7 @@ def make_update_function(config: Args) -> UpdateFunction:
             minibatch_observations = observations[indices]
             minibatch_advantages = advantages[indices]
             if config.norm_adv:
-                deviation = jnp.std(minibatch_advantages, ddof=int(minibatch_size > 1))
+                deviation = jnp.std(minibatch_advantages, ddof=1)
                 minibatch_advantages = (minibatch_advantages - jnp.mean(minibatch_advantages)) / (deviation + 1e-8)
 
             def loss(params: PPOParameters) -> tuple[Array, dict[str, Array]]:

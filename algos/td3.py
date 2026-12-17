@@ -351,10 +351,6 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
             episode_lengths[:, :active_count] += 1
             ended = np.flatnonzero(terminated | truncated)
             if ended.size:
-                reset_ids = active_ids[ended]
-                reset_obs = environment.reset_sims(
-                    reset_ids, [reset_generators[lane_id] for lane_id in reset_ids]
-                )
                 for position in ended:
                     seed_index, lane_index = divmod(int(position), active_count)
                     logger = loggers[seed_index]
@@ -363,6 +359,10 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                     episode_returns[seed_index, lane_index] = 0
                     episode_lengths[seed_index, lane_index] = 0
                 if step < config.total_timesteps:
+                    reset_ids = active_ids[ended]
+                    reset_obs = environment.reset_sims(
+                        reset_ids, [reset_generators[lane_id] for lane_id in reset_ids]
+                    )
                     observations = rows[:, NEXT_OBS_START:].copy()
                     observations[ended] = reset_obs
                     device_observations = jax.device_put(observations.reshape(seed_count, config.num_envs, -1), device)

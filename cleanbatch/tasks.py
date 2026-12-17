@@ -6,8 +6,7 @@ Each class is a port of one ``gymnasium/envs/mujoco/*.py`` file, and keeps that 
 parameter names, defaults and, importantly, its quirks: whether the reward reads the
 state before or after the step, which observations are clipped, how the reset noise is
 drawn and in what order (so that a seeded reset reproduces gymnasium's exactly), and the
-v4/v5 differences in how the survival bonus is computed. ``tests/test_equivalence.py``
-checks every one of those against gymnasium itself.
+v4/v5 differences in how the survival bonus is computed.
 
 Indexing note: ``qpos``, ``qvel`` and friends are ``(num_envs, ...)`` views, so
 ``qpos[ids, 1]`` is a batch of root heights, not one number.
@@ -59,7 +58,7 @@ class HalfCheetahTask(Task):
         )
 
     def before_step(self, env, ids):
-        env.cache["x_before"] = env.qpos[ids, 0].copy()
+        env.cache["x_before"] = env.qpos[ids, 0]
 
     def obs(self, env, ids=None):
         qpos = env.qpos if ids is None else env.qpos[ids]
@@ -121,7 +120,7 @@ class HopperTask(Task):
         env.qvel[ids] = self.qvel0 + env.np_random.uniform(-s, s, (n, self.nv))
 
     def before_step(self, env, ids):
-        env.cache["x_before"] = env.qpos[ids, 0].copy()
+        env.cache["x_before"] = env.qpos[ids, 0]
 
     def healthy(self, env, ids):
         """``is_healthy``: all of (qpos, qvel)[2:] within healthy_state_range, plus z and angle."""
@@ -200,7 +199,7 @@ class Walker2dTask(Task):
         env.qvel[ids] = self.qvel0 + env.np_random.uniform(-s, s, (n, self.nv))
 
     def before_step(self, env, ids):
-        env.cache["x_before"] = env.qpos[ids, 0].copy()
+        env.cache["x_before"] = env.qpos[ids, 0]
 
     def healthy(self, env, ids):
         z, angle = env.qpos[ids, 1], env.qpos[ids, 2]
@@ -283,9 +282,7 @@ class AntTask(Task):
     Both versions can put the clipped external contact forces in the observation and add a
     contact cost to the reward (``use_contact_forces`` in v4, off by default;
     ``include_cfrc_ext_in_observation`` in v5, on by default). Those need ``mjData.cfrc_ext``,
-    which mj_step does not compute; cleanbatch asks mjbatch for ``post_constraint`` -- the same
-    ``mj_rnePostConstraint`` call gymnasium makes after every step -- and the two then agree to
-    the last bit. tests/test_equivalence.py covers the force-carrying variants too.
+    which mjbatch computes with ``mj_rnePostConstraint`` after each step, as Gymnasium does.
     """
 
     name, xml, frame_skip, max_episode_steps = "Ant", "ant.xml", 5, 1000

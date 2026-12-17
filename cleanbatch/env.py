@@ -11,12 +11,10 @@ NEXT_STEP, which is gymnasium's default. Concretely, in each ``step``:
   against a gymnasium vector env behaves here too.
 * every other simulation takes its action, steps ``frame_skip`` MuJoCo substeps in C on
   the thread pool, and reports its observation, reward and flags.
-* on the step where ``terminated`` or ``truncated`` is True, the observation is the
-  terminal one. It is masked out of bootstrapping by ``1 - done`` in a PPO/GAE update and
-  never used as a bootstrap value, which is exactly right.
+* the step that ends an episode returns the final observation. PPO uses it to
+  bootstrap time limits when the episode was truncated and did not terminate.
 
-Everything about a step is one call into mjbatch with the GIL released; the only Python
-work per step is a handful of numpy expressions over the batch.
+Training uses ``step_subset`` and ``reset_sims`` to control resets explicitly.
 """
 
 from __future__ import annotations
@@ -32,7 +30,7 @@ from cleanbatch.task import Task
 
 
 class BatchEnv(VectorEnv):
-    metadata = {"autoreset_mode": AutoresetMode.NEXT_STEP}
+    metadata = VectorEnv.metadata | {"autoreset_mode": AutoresetMode.NEXT_STEP}
 
     def __init__(
         self,
@@ -82,7 +80,6 @@ class BatchEnv(VectorEnv):
         # Bind every field up front: mjbatch only copies out the fields bound before a call.
         names = ("qpos", "qvel", "ctrl", *task.fields)
         self.f = {name: self._batch.bind(name, dtype) for name in names}
-        # Per-simulation MjModel fields (DMC Reacher's target geom_pos). Empty for gymnasium.
         self.m = {name: self._batch.expand(name, dtype) for name in task.expand}
 
         # State the vector contract needs. single_* are what a single simulation looks like;
@@ -106,7 +103,6 @@ class BatchEnv(VectorEnv):
         self._elapsed = np.zeros(self.num_envs, np.int64)
         self._autoreset = np.zeros(self.num_envs, np.bool_)
         self._np_random, self._np_random_seed = seeding.np_random(seed)
-        # DMC tasks own a RandomState; gymnasium ports read env.np_random (a Generator).
         if hasattr(self.task, "seed"):
             self.task.seed(seed)
         self._reset_ids(np.arange(self.num_envs))
@@ -194,7 +190,12 @@ class BatchEnv(VectorEnv):
         return self.task.obs(self), reward, terminated, truncated, infos
 
     def expand_field(self, name: str, dtype: type | None = None) -> np.ndarray:
-        """Lazily expand an MjModel field per simulation and return its live (num_envs, ...) view."""
+        """Return the live (num_envs, ...) view of an mjModel field in ``env.m``.
+
+        Fields declared in ``Task.expand`` are available at the first reset. Other
+        fields are allocated on first access. Writes persist across resets.
+        Recomputing derived model constants requires mjbatch's ``set_const``.
+        """
         if name not in self.m:
             self.m[name] = self._batch.expand(name, dtype)
         return self.m[name]

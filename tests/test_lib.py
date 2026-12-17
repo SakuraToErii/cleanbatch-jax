@@ -2,8 +2,11 @@
 
 import json
 import os
+import runpy
 import shlex
+import shutil
 import tomllib
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
@@ -13,10 +16,12 @@ from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
+import mjbatch._bindings
 import numpy as np
 import pytest
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
+import cleanbatch
 from rl import envs
 from rl import eval as eval_module
 from rl.checkpoint import load_checkpoint, save_checkpoint
@@ -110,6 +115,28 @@ def test_parse_seed_spec(spec: str, expected: tuple[int, ...]) -> None:
 def test_reject_invalid_seed_spec(spec: str) -> None:
     with pytest.raises(ConfigError):
         parse_seed_spec(spec)
+
+
+def test_extension_warning_only_checks_vendored_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An installed package used to mistake the working directory's csrc for mjbatch."""
+    monkeypatch.chdir(tmp_path)
+    package = tmp_path / "installed" / "cleanbatch"
+    package.mkdir(parents=True)
+    entry = str(shutil.copy(cleanbatch.__file__, package))
+    source = tmp_path / "csrc" / "batch.h"
+    source.parent.mkdir()
+    source.touch()
+    newer = Path(mjbatch._bindings.__file__).stat().st_mtime + 60
+    os.utime(source, (newer, newer))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        runpy.run_path(entry)
+
+    vendored = package.parent / "vendor" / "mjbatch" / "src" / "mjbatch" / "csrc"
+    vendored.mkdir(parents=True)
+    source.rename(vendored / source.name)
+    with pytest.warns(RuntimeWarning, match="batch.h"):
+        runpy.run_path(entry)
 
 
 @pytest.mark.parametrize("env_id", ["HalfCheetah-v4", "Hopper-v4", "Humanoid-v4"])

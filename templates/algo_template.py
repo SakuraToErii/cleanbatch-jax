@@ -135,7 +135,7 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
         ) as evaluator,
     ):
         bounds = ActionBounds.from_backend(environment, device)
-        init_keys, update_keys, action_keys = stack_pytrees([split_seed_keys(seed) for seed in seeds])
+        init_keys, update_keys, _ = stack_pytrees([split_seed_keys(seed) for seed in seeds])
         state = jax.jit(
             jax.vmap(
                 lambda init_key, update_key: initialize_state(
@@ -197,32 +197,28 @@ def train_group(config: Args, seeds: tuple[int, ...], loggers: list[RunLogger], 
                 active_ids, host_actions.reshape(-1, environment.action_dim)
             )
             timer.lap("env_step")
-            next_observations = next_obs.astype(np.float32).reshape(seed_count, active_count, environment.obs_dim)
-            device_next_obs = jax.device_put(next_observations, device)
 
             episode_returns[:, :active_count] += rewards.reshape(seed_count, active_count)
             episode_lengths[:, :active_count] += 1
             ended = np.flatnonzero(terminated | truncated)
-            if ended.size:
-                reset_ids = active_ids[ended]
-                reset_obs = environment.reset_sims(reset_ids, [reset_generators[lane_id] for lane_id in reset_ids])
-                for position in ended:
-                    seed_index, lane_index = divmod(int(position), active_count)
-                    logger = loggers[seed_index]
-                    logger.scalar("train/episodic_return", episode_returns[seed_index, lane_index], previous_step + lane_index + 1)
-                    logger.scalar("train/episodic_length", episode_lengths[seed_index, lane_index], previous_step + lane_index + 1)
-                    episode_returns[seed_index, lane_index] = 0
-                    episode_lengths[seed_index, lane_index] = 0
-                if step < config.total_timesteps:
-                    observations = next_observations.copy()
-                    observations.reshape(-1, environment.obs_dim)[ended] = reset_obs
-                    device_observations = jax.device_put(observations, device)
-            elif active_count == config.num_envs and step < config.total_timesteps:
-                device_observations = device_next_obs
+            for position in ended:
+                seed_index, lane_index = divmod(int(position), active_count)
+                logger = loggers[seed_index]
+                logger.scalar("train/episodic_return", episode_returns[seed_index, lane_index], previous_step + lane_index + 1)
+                logger.scalar("train/episodic_length", episode_lengths[seed_index, lane_index], previous_step + lane_index + 1)
+                episode_returns[seed_index, lane_index] = 0
+                episode_lengths[seed_index, lane_index] = 0
+            if step < config.total_timesteps:
+                observations = next_obs.astype(np.float32)
+                if ended.size:
+                    reset_ids = active_ids[ended]
+                    observations[ended] = environment.reset_sims(
+                        reset_ids, [reset_generators[lane_id] for lane_id in reset_ids]
+                    )
+                device_observations = jax.device_put(observations.reshape(seed_count, config.num_envs, -1), device)
             timer.lap("collection", device_observations)
 
             # Insert algorithm JIT update here (`donate_argnums=(0,)`).
-            _ = action_keys
 
             validation_due = step == config.total_timesteps or (config.eval_freq > 0 and step >= next_eval_step)
             if validation_due:
