@@ -1,5 +1,7 @@
 # cleanbatch-jax
 
+**English** | [简体中文](README.zh-CN.md)
+
 Single-file implementations of **PPO**, **TD3**, and **TD3 with Random Network Distillation (RND)** for continuous control in JAX.
 
 [CleanBatch](cleanbatch/) steps MuJoCo environments in parallel on the CPU. JAX runs the policy and optimizer on a CPU or GPU. Use `jax.vmap` to train independent policies for several random seeds on one device.
